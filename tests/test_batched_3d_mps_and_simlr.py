@@ -75,8 +75,8 @@ class ScalarSyncGuard:
         torch.Tensor.cpu = self._orig_cpu
 
 
-def test_version_is_3_9_0():
-    assert nsa_flow.__version__ == "3.9.0"
+def test_version_is_3_10_0():
+    assert nsa_flow.__version__ == "3.10.0"
 
 
 # =============================================================================
