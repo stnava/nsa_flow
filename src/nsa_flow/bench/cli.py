@@ -79,14 +79,18 @@ def cmd_check(a):
         print(f"baseline written: {BASELINE}")
         return 0
     base = json.loads(BASELINE.read_text())
+    # informational estimates (expect == "info", e.g. signed rotations) vary across LAPACK/Python builds
+    # by about 1e-3, so they get their own wider tolerance; gated estimates keep --tol.
+    info = {f"{v['dataset']}|{v['protocol']}|{v['metric']}|{v['method']}" for v in verdicts if v["expect"] == "info"}
+    tol_of = lambda k: a.info_tol if k in info else a.tol
     bad = {k: (base.get(k), cur.get(k)) for k in set(base) | set(cur)
-           if base.get(k) is None or cur.get(k) is None or abs(base[k] - cur[k]) > a.tol}
+           if base.get(k) is None or cur.get(k) is None or abs(base[k] - cur[k]) > tol_of(k)}
     if bad:
         print("CHECK FAILED (baseline vs current):")
         for k, (b, c) in sorted(bad.items()):
             print(f"  {k}: {b} -> {c}")
         return 1
-    print(f"check ok ({len(cur)} primary estimates within {a.tol})")
+    print(f"check ok ({len(cur)} primary estimates; gated within {a.tol}, informational within {a.info_tol})")
     return 0
 
 
@@ -109,7 +113,9 @@ def main(argv=None):
     p.add_argument("--brief", action="store_true", help="verdicts + solver health only")
     p.set_defaults(fn=cmd_report)
     p = sub.add_parser("check"); p.add_argument("--update", action="store_true")
-    p.add_argument("--tol", type=float, default=1e-3); p.set_defaults(fn=cmd_check)
+    p.add_argument("--tol", type=float, default=1e-3)
+    p.add_argument("--info-tol", type=float, default=1e-2, help="tolerance for expect='info' estimates")
+    p.set_defaults(fn=cmd_check)
     a = ap.parse_args(argv)
     return a.fn(a) or 0
 
