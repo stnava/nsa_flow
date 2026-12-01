@@ -651,6 +651,12 @@ def test_retract_anchored_matches_nsa_flow(orth, nonneg, dtype):
 
 def test_retract_anchored_and_nsa_flow_batched_3d():
     """3-D [B, p, k] batched anchored retraction works in C++ parallel, pure-torch batched, and nsa_flow."""
+    # With the native kernel the batched call and the per-item loop run the same code and agree to round-off. On the
+    # pure-Python path (NSA_FLOW_DISABLE_NATIVE=1) the batched solver takes different iterates and the two agree to
+    # the solver tolerance: measured 3.2e-6 here (3.6e-6 on v3.9.0), so the bound is the 1e-4 this test already uses
+    # for its pure-torch comparison below.
+    from nsa_flow import lbfgsb as _lb
+    same_kernel_atol = 1e-12 if _lb._native is not None else 1e-4
     from nsa_flow import retract_anchored
     from nsa_flow.solve import _retract_anchored_batched_torch
 
@@ -661,13 +667,13 @@ def test_retract_anchored_and_nsa_flow_batched_3d():
     # Scalar w
     Yb_s, info_s = retract_anchored(Xb, w=0.5, nonneg=True, tol=1e-6, return_info=True)
     Y_loop_s = torch.stack([retract_anchored(Xb[i], w=0.5, nonneg=True, tol=1e-6) for i in range(5)])
-    assert torch.allclose(Yb_s, Y_loop_s, atol=1e-12)
+    assert torch.allclose(Yb_s, Y_loop_s, atol=same_kernel_atol)
     assert info_s["converged"] is True
 
     # Per-batch vector w
     Yb_v = retract_anchored(Xb, w=ws, nonneg=True, tol=1e-6)
     Y_loop_v = torch.stack([retract_anchored(Xb[i], w=ws[i], nonneg=True, tol=1e-6) for i in range(5)])
-    assert torch.allclose(Yb_v, Y_loop_v, atol=1e-12)
+    assert torch.allclose(Yb_v, Y_loop_v, atol=same_kernel_atol)
 
     # Pure-PyTorch batched SPG path (used on CUDA/MPS)
     Yb_pt, _, _, _, stops_pt, _ = _retract_anchored_batched_torch(Xb, ws, nonneg=True, tol=1e-6)
@@ -677,7 +683,7 @@ def test_retract_anchored_and_nsa_flow_batched_3d():
     # Unified nsa_flow accepts 3-D [B, p, k] in anchored mode
     res_b = nsa_flow(Xb, w=0.5, nonneg=True, tol=1e-6)
     assert res_b.Y.shape == (5, 30, 3)
-    assert torch.allclose(res_b.Y, Y_loop_s, atol=1e-12)
+    assert torch.allclose(res_b.Y, Y_loop_s, atol=same_kernel_atol)
     assert res_b.converged is True
 
     # Batched k=1 skips
