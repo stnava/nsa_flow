@@ -94,7 +94,17 @@ def test_direction_parity_20_random_states():
         assert torch.equal(fixed, fixed_c), f"State {state_idx}: fixed mask mismatch"
         d_diff = (d_py - d_c).abs().max().item()
         d_scale = max(1.0, d_py.abs().max().item())
-        assert d_diff / d_scale < 1e-11, f"State {state_idx}: d rel diff {d_diff / d_scale} >= 1e-11"
+        # The step solves the 2m x 2m system ``N v = M W_f' r`` of the subspace minimisation, so two correct kernels can
+        # differ by its conditioning times machine epsilon. The bound is 1e-11 for a well-conditioned state and
+        # ``16 eps cond(N)`` beyond that. (The projected subspace step returns the full Newton point; the truncated step
+        # it replaced scaled an ill-conditioned one down to the first bound, which hid this.)
+        cond_n = 1.0
+        if H.m > 0:
+            Wf = H.W * (~fixed).to(dtype).unsqueeze(1)
+            N_mat = torch.eye(H.W.shape[1], dtype=dtype) - (H.M @ (Wf.T @ Wf)) / H.theta
+            cond_n = float(torch.linalg.cond(N_mat))
+        bound = max(1e-11, 16.0 * torch.finfo(dtype).eps * cond_n)
+        assert d_diff / d_scale < bound, f"State {state_idx}: d rel diff {d_diff / d_scale} >= {bound} (cond(N) = {cond_n:.2e})"
         a_diff = abs(a_max_py - a_max_c)
         assert a_diff < 1e-12, f"State {state_idx}: a_max diff {a_diff} >= 1e-12"
 

@@ -850,11 +850,27 @@ inline void lbfgsb_direction_core(
             }
         }
 
+        // Morales & Nocedal (2011, "Remark on Algorithm 778"): project the subspace minimiser onto the box and keep it
+        // when the step from x is a descent direction; otherwise fall back to the truncated step. Truncation stops at
+        // the first bound met and so adds one coordinate to the active set per iteration.
+        double dg_proj = 0.0;
         for (int64_t i = 0; i < n; ++i) {
-            scalar_t d_val = (x_cp_ptr[i] + alpha * d_hat[i]) - x_ptr[i];
+            scalar_t xp = x_cp_ptr[i] + d_hat[i];
+            if (has_lo && xp < lo_ptr[i]) xp = lo_ptr[i];
+            if (has_hi && xp > hi_ptr[i]) xp = hi_ptr[i];
+            scalar_t d_val = xp - x_ptr[i];
             if (has_lo && x_ptr[i] <= lo_ptr[i] && d_val < 0) d_val = 0.0;
             if (has_hi && x_ptr[i] >= hi_ptr[i] && d_val > 0) d_val = 0.0;
             dir_ptr[i] = d_val;
+            dg_proj += static_cast<double>(d_val) * static_cast<double>(g_ptr[i]);
+        }
+        if (!(dg_proj < 0.0)) {
+            for (int64_t i = 0; i < n; ++i) {
+                scalar_t d_val = (x_cp_ptr[i] + alpha * d_hat[i]) - x_ptr[i];
+                if (has_lo && x_ptr[i] <= lo_ptr[i] && d_val < 0) d_val = 0.0;
+                if (has_hi && x_ptr[i] >= hi_ptr[i] && d_val > 0) d_val = 0.0;
+                dir_ptr[i] = d_val;
+            }
         }
     } else {
         for (int64_t i = 0; i < n; ++i) {

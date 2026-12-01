@@ -352,7 +352,18 @@ def _subspace_min_tensor(x, g, x_cp, c, free_f, lo, hi, W, M, th, m):
     if hi is not None:
         lim = torch.where(d_hat > 0, (hi - x_cp) / d_hat.clamp_min(tiny), inf)
         alpha = torch.minimum(alpha, lim.clamp_min(0.0).min())
-    return x_cp + alpha * d_hat
+    x_trunc = x_cp + alpha * d_hat
+    # Morales & Nocedal (2011, "Remark on Algorithm 778"): project the subspace minimiser onto the box and keep it when
+    # the step from ``x`` is a descent direction; fall back to the truncated step otherwise.  Truncation stops at the
+    # first bound met, so it adds one coordinate to the active set per iteration; the projection adds every coordinate
+    # the minimiser sends past a bound.
+    x_proj = x_cp + d_hat
+    if lo is not None:
+        x_proj = torch.maximum(x_proj, lo)
+    if hi is not None:
+        x_proj = torch.minimum(x_proj, hi)
+    descent = ((x_proj - x) * g).sum() < 0.0
+    return torch.where(descent, x_proj, x_trunc)
 
 
 def _subspace_min(x, g, x_cp, c, fixed, lo, hi, H):
