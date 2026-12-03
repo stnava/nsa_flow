@@ -8,12 +8,83 @@ coincide -- as they do, for instance, at any orthogonal initialisation.  The
 polar factor itself is smooth wherever ``Y`` has full column rank; its derivative
 divides by ``h_i + h_j > 0`` instead, and so never degenerates.
 """
+import math
+
 import torch
 
 from .linalg import safe_eigh
 
 __all__ = ["project_nonneg", "project_scaled_stiefel", "polar_factor",
            "simlr_sparseness", "_resolve_column_sign_gauge"]
+
+
+def _resolve_simlr_n_keep(p, sparseness, k=None):
+    """Resolve scalar or length-``k`` ``sparseness`` into ``None``, scalar ``int``, or ``List[Optional[int]]``.
+
+    A scalar ``sparseness`` keeps NSA-Flow's existing scalar contract. A 1-D
+    sequence of length ``k`` returns ``None`` when every column is unconstrained
+    (``None``, ``<= 0``, or ``n_keep >= p``), collapses to a scalar ``int``
+    when every active column shares the same target count, and otherwise
+    returns a length-``k`` list with ``None`` on unconstrained columns.
+    """
+    if sparseness is None:
+        return None
+    is_seq = False
+    if isinstance(sparseness, torch.Tensor):
+        if sparseness.ndim > 1:
+            raise ValueError(
+                f"sparseness tensor must be 0-D or 1-D; got shape {tuple(sparseness.shape)}"
+            )
+        is_seq = (sparseness.ndim == 1)
+    elif isinstance(sparseness, (list, tuple)):
+        is_seq = True
+    elif hasattr(sparseness, "__len__") and not isinstance(sparseness, (str, bytes)):
+        if getattr(sparseness, "ndim", 1) > 1:
+            raise ValueError("per-column sparseness must be 1-D")
+        is_seq = (getattr(sparseness, "ndim", 1) == 1)
+
+    if not is_seq:
+        if isinstance(sparseness, torch.Tensor):
+            sparseness = sparseness.item()
+        elif hasattr(sparseness, "item") and getattr(sparseness, "ndim", 0) == 0:
+            sparseness = sparseness.item()
+        q = float(sparseness)
+        if not math.isfinite(q) or q > 1.0:
+            raise ValueError(f"sparseness must lie in (-inf, 1] or be None; got {sparseness!r}")
+        if q <= 0.0:
+            return None
+        q = min(q, 0.999)
+        if p <= 1:
+            return p
+        return max(1, int(round(p * (1.0 - q))))
+
+    seq = sparseness.tolist() if isinstance(sparseness, torch.Tensor) else list(sparseness)
+    if k is not None and len(seq) != k:
+        raise ValueError(
+            f"per-column sparseness length ({len(seq)}) must match k={k}"
+        )
+    if len(seq) == 0:
+        return None
+
+    nks = []
+    for qv in seq:
+        if qv is None:
+            nks.append(None)
+            continue
+        qf = float(qv)
+        if not math.isfinite(qf) or qf > 1.0:
+            raise ValueError(f"sparseness must lie in (-inf, 1] or be None; got {qv!r}")
+        if qf <= 0.0 or p <= 1:
+            nks.append(None)
+            continue
+        nk = max(1, int(round(p * (1.0 - min(qf, 0.999)))))
+        nks.append(None if nk >= p else nk)
+
+    if all(nk is None for nk in nks):
+        return None
+    if all(nk is not None for nk in nks) and len(set(nks)) == 1:
+        return nks[0]
+    return nks
 
 
 def project_nonneg(Y):
@@ -83,11 +154,13 @@ def _simlr_sparseness_tie_break_2d(Y_2d, out_2d, tied_1d, mag_d_2d, vals_2d,
     cols_out = [None] * k
     pending = []
     tied_flags = tied_1d.tolist()
+    is_vec = isinstance(n_keep, list)
     for j in range(k):
         if not tied_flags[j]:
             cols_out[j] = out_2d[:, j]
             continue
-        thresh = vals_2d[n_keep, j]
+        nk_j = n_keep[j] if is_vec else n_keep
+        thresh = vals_2d[nk_j, j]
         tol_j = tol_j_1d[j]
         mag_dj = mag_d_2d[:, j]
         if use_soft:
@@ -122,7 +195,8 @@ def _simlr_sparseness_tie_break_2d(Y_2d, out_2d, tied_1d, mag_d_2d, vals_2d,
     for _, j, strict_mask, tie_mask in pending:
         col = Y_2d[:, j]
         col_d = col.detach()
-        need = n_keep - int(strict_mask.sum().tolist())
+        nk_j = n_keep[j] if is_vec else n_keep
+        need = nk_j - int(strict_mask.sum().tolist())
         tie_idx = torch.nonzero(tie_mask, as_tuple=False).flatten()
         chosen_mask = strict_mask.clone()
         cur_vec = torch.where(chosen_mask, col_d, torch.zeros_like(col_d))
@@ -171,10 +245,10 @@ def simlr_sparseness(Y, sparseness=None, nonneg=False, alg="soft", only_if_dense
     r"""Column-wise quantile soft/hard thresholding (R ``ANTsR::simlr`` convention).
 
     Accepts 2-D ``[p, k]`` or 3-D batched ``[B, p, k]`` tensors natively on-device.
-    For each column ``j``, retains at most the top
-    ``n_keep = max(1, round(p * (1 - sparseness)))`` entries by magnitude and
-    shrinks surviving entries by the ``(1 - sparseness)`` order-statistic
-    threshold when ``alg == 'soft'``.
+    ``sparseness`` may be ``None``, a scalar float, or a length-``k`` sequence
+    giving a separate target ``n_keep_j = max(1, round(p * (1 - sparseness_j)))``
+    (or ``None`` for no truncation) per column ``j``. Shrinks surviving entries by
+    the ``(1 - sparseness_j)`` order-statistic threshold when ``alg == 'soft'``.
 
     When magnitudes tie at the ``n_keep``-th order-statistic boundary, breaks
     ties jointly across columns to minimise squared cosine overlap with already-
@@ -197,17 +271,17 @@ def simlr_sparseness(Y, sparseness=None, nonneg=False, alg="soft", only_if_dense
         )
     if nonneg:
         Y = _resolve_column_sign_gauge(Y).clamp_min(0.0)
-    if sparseness is None:
+    if sparseness is None or Y.numel() == 0:
         return Y
-    q = float(sparseness)
-    if q <= 0.0 or Y.numel() == 0:
-        return Y
-    q = min(q, 0.999)
     p, k = Y.shape[-2], Y.shape[-1]
     if p <= 1 or k == 0:
+        _resolve_simlr_n_keep(p, sparseness, k=k)
         return Y
-    n_keep = max(1, int(round(p * (1.0 - q))))
-    if n_keep >= p:
+    n_keep = _resolve_simlr_n_keep(p, sparseness, k=k)
+    if n_keep is None:
+        return Y
+    is_vec = isinstance(n_keep, list)
+    if not is_vec and n_keep >= p:
         return Y
 
     eps_dtype = torch.finfo(Y.dtype).eps
@@ -219,35 +293,81 @@ def simlr_sparseness(Y, sparseness=None, nonneg=False, alg="soft", only_if_dense
     max_mag = mag_d.amax(dim=-2, keepdim=True)
     zero_col = max_mag <= 0.0
 
-    if only_if_denser:
-        clean_mask = mag_d > (1e-12 * max_mag)
-        nnz = clean_mask.sum(dim=-2, keepdim=True)
-        already_sparse = (~zero_col) & (nnz <= n_keep)
-        clean_Y = torch.where(clean_mask, Y, torch.zeros_like(Y))
-    else:
-        already_sparse = torch.zeros_like(zero_col)
-        clean_Y = None
-
     tol_j = eps_tie_rel * max_mag
     vals, idx_sort = torch.sort(mag_d, dim=-2, descending=True)
-    thresh = vals[..., n_keep:n_keep + 1, :]
-    val_last_keep = vals[..., n_keep - 1:n_keep, :]
 
-    if use_soft:
-        val_top = vals[..., 0:1, :]
-        shrunk = torch.sign(Y) * torch.clamp(mag - thresh, min=0.0)
-        near_tie = (val_last_keep - thresh) <= tol_j
-        shrunk_clean = torch.where(mag_d > thresh + tol_j, shrunk, torch.zeros_like(shrunk))
-        untied_out = torch.where(near_tie, shrunk_clean, shrunk)
-        tied_col = (~zero_col) & (~already_sparse) & ((val_top - thresh) <= tol_j)
+    if not is_vec:
+        if only_if_denser:
+            clean_mask = mag_d > (1e-12 * max_mag)
+            nnz = clean_mask.sum(dim=-2, keepdim=True)
+            already_sparse = (~zero_col) & (nnz <= n_keep)
+            clean_Y = torch.where(clean_mask, Y, torch.zeros_like(Y))
+        else:
+            already_sparse = torch.zeros_like(zero_col)
+            clean_Y = None
+
+        thresh = vals[..., n_keep:n_keep + 1, :]
+        val_last_keep = vals[..., n_keep - 1:n_keep, :]
+
+        if use_soft:
+            val_top = vals[..., 0:1, :]
+            shrunk = torch.sign(Y) * torch.clamp(mag - thresh, min=0.0)
+            near_tie = (val_last_keep - thresh) <= tol_j
+            shrunk_clean = torch.where(mag_d > thresh + tol_j, shrunk, torch.zeros_like(shrunk))
+            untied_out = torch.where(near_tie, shrunk_clean, shrunk)
+            tied_col = (~zero_col) & (~already_sparse) & ((val_top - thresh) <= tol_j)
+        else:
+            keep_mask = torch.zeros_like(mag_d, dtype=torch.bool)
+            keep_mask.scatter_(-2, idx_sort[..., :n_keep, :], True)
+            untied_out = torch.where(keep_mask, Y, torch.zeros_like(Y))
+            tied_col = (~zero_col) & (~already_sparse) & (thresh > tol_j) & ((val_last_keep - thresh) <= tol_j)
+
+        out = torch.where(already_sparse, clean_Y, untied_out) if only_if_denser else untied_out
+        out = torch.where(zero_col, torch.zeros_like(Y), out)
     else:
-        keep_mask = torch.zeros_like(mag_d, dtype=torch.bool)
-        keep_mask.scatter_(-2, idx_sort[..., :n_keep, :], True)
-        untied_out = torch.where(keep_mask, Y, torch.zeros_like(Y))
-        tied_col = (~zero_col) & (~already_sparse) & (thresh > tol_j) & ((val_last_keep - thresh) <= tol_j)
+        col_shape = (1, 1, k) if Y.ndim == 3 else (1, k)
+        nk_list = [p if nk is None else int(nk) for nk in n_keep]
+        nk_t = torch.tensor(nk_list, dtype=torch.int64, device=Y.device).reshape(col_shape)
+        sparse_col = torch.tensor([nk is not None for nk in n_keep], dtype=torch.bool, device=Y.device).reshape(col_shape)
+        thresh_idx = torch.tensor(
+            [p - 1 if nk is None else int(nk) for nk in n_keep],
+            dtype=torch.long, device=Y.device,
+        ).reshape(col_shape)
+        if Y.ndim == 3:
+            thresh_idx = thresh_idx.expand(Y.shape[0], 1, k)
+        last_idx = (thresh_idx - 1).clamp_min(0)
+        thresh = vals.gather(-2, thresh_idx)
+        val_last_keep = vals.gather(-2, last_idx)
 
-    out = torch.where(already_sparse, clean_Y, untied_out) if only_if_denser else untied_out
-    out = torch.where(zero_col, torch.zeros_like(Y), out)
+        if only_if_denser:
+            clean_mask = mag_d > (1e-12 * max_mag)
+            nnz = clean_mask.sum(dim=-2, keepdim=True)
+            already_sparse = (~zero_col) & sparse_col & (nnz <= nk_t)
+            clean_Y = torch.where(clean_mask, Y, torch.zeros_like(Y))
+        else:
+            already_sparse = torch.zeros_like(zero_col)
+            clean_Y = None
+
+        if use_soft:
+            val_top = vals[..., 0:1, :]
+            shrunk = torch.sign(Y) * torch.clamp(mag - thresh, min=0.0)
+            near_tie = (val_last_keep - thresh) <= tol_j
+            shrunk_clean = torch.where(mag_d > thresh + tol_j, shrunk, torch.zeros_like(shrunk))
+            untied_out = torch.where(near_tie, shrunk_clean, shrunk)
+            tied_col = (~zero_col) & sparse_col & (~already_sparse) & ((val_top - thresh) <= tol_j)
+        else:
+            row_shape = (1, p, 1) if Y.ndim == 3 else (p, 1)
+            keep_ranks = torch.arange(p, dtype=torch.int64, device=Y.device).reshape(row_shape) < nk_t
+            if Y.ndim == 3:
+                keep_ranks = keep_ranks.expand(Y.shape[0], p, k)
+            keep_mask = torch.zeros_like(mag_d, dtype=torch.bool)
+            keep_mask.scatter_(-2, idx_sort, keep_ranks)
+            untied_out = torch.where(keep_mask, Y, torch.zeros_like(Y))
+            tied_col = (~zero_col) & sparse_col & (~already_sparse) & (thresh > tol_j) & ((val_last_keep - thresh) <= tol_j)
+
+        sparse_out = torch.where(already_sparse, clean_Y, untied_out) if only_if_denser else untied_out
+        sparse_out = torch.where(zero_col, torch.zeros_like(Y), sparse_out)
+        out = torch.where(sparse_col, sparse_out, Y)
 
     has_tie = tied_col.any()
     if not (has_tie.tolist() if Y.device.type != "cpu" else bool(has_tie)):

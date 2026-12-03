@@ -40,7 +40,7 @@ from .energy import (energy, stiefel_defect_normalised, grad_stiefel_defect,
                      value_and_grad, aligned_target)
 from .linalg import varimax
 from .optim import minimise, optimizer_names
-from .project import project_nonneg, simlr_sparseness
+from .project import _resolve_simlr_n_keep, project_nonneg, simlr_sparseness
 from .subspace import (SubspaceAnchor, negative_mass, subspace_fidelity,
                        grad_subspace_fidelity)
 
@@ -158,34 +158,57 @@ def _subspace_vg(anchor, inv_k):
     return vg
 
 
-def _sparseness_n_keep(p, sparseness):
-    """Return ``n_keep`` for quantile ``sparseness`` (or ``None`` when inactive)."""
-    if sparseness is None:
-        return None
-    q = float(sparseness)
-    if q <= 0.0:
-        return None
-    q = min(q, 0.999)
-    if p <= 1:
-        return p
-    return max(1, int(round(p * (1.0 - q))))
+def _sparseness_n_keep(p, sparseness, k=None):
+    """Return ``n_keep`` for scalar or length-``k`` ``sparseness`` (or ``None`` when inactive)."""
+    return _resolve_simlr_n_keep(p, sparseness, k=k)
 
 
 def _any_column_denser(Y, n_keep):
     """For 2-D ``[p, k]``, return ``bool``; for 3-D ``[B, p, k]``, return ``BoolTensor[B]``."""
     p, k = Y.shape[-2], Y.shape[-1]
-    if n_keep is None or n_keep <= 0 or n_keep >= p or p <= 1 or k == 0 or Y.numel() == 0:
+    if n_keep is None or p <= 1 or k == 0 or Y.numel() == 0:
         if Y.ndim == 3:
             return torch.zeros(Y.shape[0], dtype=torch.bool, device=Y.device)
         return False
+    if isinstance(n_keep, list):
+        nk_list = [p if (nk is None or int(nk) <= 0 or int(nk) >= p) else int(nk) for nk in n_keep]
+        if all(nk >= p for nk in nk_list):
+            if Y.ndim == 3:
+                return torch.zeros(Y.shape[0], dtype=torch.bool, device=Y.device)
+            return False
+        nk_t = torch.tensor(nk_list, dtype=torch.int64, device=Y.device)
+    else:
+        if n_keep <= 0 or n_keep >= p:
+            if Y.ndim == 3:
+                return torch.zeros(Y.shape[0], dtype=torch.bool, device=Y.device)
+            return False
+        nk_t = n_keep
     mag = Y.detach().abs()
     max_mag = mag.amax(dim=-2, keepdim=True)
     active = (max_mag > 0).squeeze(-2)
     nnz = (mag > (1e-12 * max_mag)).sum(dim=-2)
-    denser = (active & (nnz > n_keep)).any(dim=-1)
+    denser = (active & (nnz > nk_t)).any(dim=-1)
     if Y.ndim == 2:
         return bool(denser.tolist() if Y.device.type != "cpu" else bool(denser))
     return denser
+
+
+def _support_mask_for_n_keep(Ys, n_keep):
+    """Build anchored stage-2 support mask leaving dense (``n_keep[j] is None``) columns unmasked."""
+    mask = (Ys != 0).to(dtype=Ys.dtype, device=Ys.device)
+    if isinstance(n_keep, list):
+        p = Ys.shape[-2]
+        dense_cols = torch.tensor(
+            [nk is None or int(nk) >= p for nk in n_keep],
+            dtype=torch.bool, device=Ys.device,
+        )
+        if _flag_true(dense_cols.any()):
+            mask = mask.clone()
+            if Ys.ndim == 2:
+                mask[:, dense_cols] = 1.0
+            else:
+                mask[:, :, dense_cols] = 1.0
+    return mask
 
 
 def _lane_pre_feasible(X, nonneg):
@@ -445,7 +468,7 @@ def _retract_anchored_2d_core(X0, wf, *, nonneg, init, tol, max_iter, orth,
                 if not torch.isfinite(X0).all():
                     raise ValueError("target contains non-finite values")
                 Y = (X0.clone() if n_keep is None else
-                     simlr_sparseness(X0, float(sparseness), nonneg=bool(nonneg),
+                     simlr_sparseness(X0, sparseness, nonneg=bool(nonneg),
                                       alg="hard", only_if_denser=True))
                 if return_info:
                     return Y, {"converged": True, "stop_reason": "skipped", "certificate": "trivial",
@@ -460,10 +483,10 @@ def _retract_anchored_2d_core(X0, wf, *, nonneg, init, tol, max_iter, orth,
                     raise ValueError(f"init shape {tuple(init_t.shape)} != target shape {tuple(X0.shape)}")
             Y, _f, n_grad, _n_fun, iters, stop, gmap, sparse_stage, need_tie = _native.retract_anchored_cpu(
                 X0.detach(), init_t, wf, bool(nonneg), orth, tol, int(max_iter), 10, None, n_keep_cpp)
-            if need_tie and n_keep_cpp > 0:
-                Ys = simlr_sparseness(Y, float(sparseness), nonneg=bool(nonneg),
+            if (need_tie and n_keep_cpp > 0) or (isinstance(n_keep, list) and _any_column_denser(Y, n_keep)):
+                Ys = simlr_sparseness(Y, sparseness, nonneg=bool(nonneg),
                                       alg="hard", only_if_denser=True)
-                mask_t = (Ys != 0).to(dtype=Y.dtype, device=Y.device)
+                mask_t = _support_mask_for_n_keep(Ys, n_keep)
                 Y, _f2, ng2, _nf2, it2, stop, gmap, _, _ = _native.retract_anchored_cpu(
                     X0.detach(), Ys.detach(), wf, bool(nonneg), orth, tol, int(max_iter), 10, mask_t, 0)
                 n_grad += ng2
@@ -483,7 +506,7 @@ def _retract_anchored_2d_core(X0, wf, *, nonneg, init, tol, max_iter, orth,
         raise ValueError("target contains non-finite values")
     if k <= 1:
         Y = (X0.clone() if n_keep is None else
-             simlr_sparseness(X0, float(sparseness), nonneg=bool(nonneg),
+             simlr_sparseness(X0, sparseness, nonneg=bool(nonneg),
                               alg="hard", only_if_denser=True))
         if return_info:
             return Y, {"converged": True, "stop_reason": "skipped", "certificate": "trivial",
@@ -520,7 +543,7 @@ def _retract_anchored_3d_core(X0, init_t, w_tensor, ws_list, *, nonneg, tol,
         if n_keep is None:
             Y = X0.clone()
         else:
-            Y = simlr_sparseness(X0, float(sparseness), nonneg=bool(nonneg),
+            Y = simlr_sparseness(X0, sparseness, nonneg=bool(nonneg),
                                  alg="hard", only_if_denser=True)
         if return_info:
             return Y, {"converged": True, "stop_reason": "skipped",
@@ -537,14 +560,20 @@ def _retract_anchored_3d_core(X0, init_t, w_tensor, ws_list, *, nonneg, tol,
             ws_cpp = ws_list if ws_list is not None else w_tensor.detach().cpu().double().flatten().tolist()
             Y, _es, n_grads, iters_v, stops, gmaps, sparse_stages, need_ties = _native.retract_anchored_batched_cpu(
                 X0.detach(), init_t, ws_cpp, bool(nonneg), orth, tol, int(max_iter), 10, n_keep_cpp)
+            tie_idx = []
             if n_keep_cpp > 0 and any(need_ties):
                 tie_idx = [b for b, t in enumerate(need_ties) if t]
-                Ys_tie = simlr_sparseness(Y[tie_idx], float(sparseness), nonneg=bool(nonneg),
+            elif isinstance(n_keep, list):
+                dense_mask = _any_column_denser(Y, n_keep)
+                if _flag_true(dense_mask.any()):
+                    tie_idx = torch.nonzero(dense_mask, as_tuple=False).flatten().tolist()
+            if tie_idx:
+                Ys_tie = simlr_sparseness(Y[tie_idx], sparseness, nonneg=bool(nonneg),
                                           alg="hard", only_if_denser=True)
                 for i_t, b in enumerate(tie_idx):
                     wb = ws_cpp[0] if len(ws_cpp) == 1 else ws_cpp[b]
                     Ys = Ys_tie[i_t]
-                    mask_t = (Ys != 0).to(dtype=Y.dtype, device=Y.device)
+                    mask_t = _support_mask_for_n_keep(Ys, n_keep)
                     Yb, _f2, ng2, _nf2, it2, st2, gm2, _, _ = _native.retract_anchored_cpu(
                         X0[b].detach(), Ys.detach(), wb, bool(nonneg), orth, tol, int(max_iter), 10, mask_t, 0)
                     Y[b] = Yb
@@ -571,13 +600,14 @@ def _retract_anchored_3d_core(X0, init_t, w_tensor, ws_list, *, nonneg, tol,
             X0.detach(), w_vec, nonneg=nonneg, init=init_t, tol=tol,
             max_iter=int(max_iter), orth=orth, return_stats=return_info)
         sparse_stages = [False] * B if return_info else None
-        if n_keep is not None and n_keep < p:
+        has_sparse = (isinstance(n_keep, int) and n_keep < p) or isinstance(n_keep, list)
+        if has_sparse:
             dense_mask = _any_column_denser(Y, n_keep)
             if _flag_true(dense_mask.any()):
-                Ys_batch = simlr_sparseness(Y[dense_mask], float(sparseness),
+                Ys_batch = simlr_sparseness(Y[dense_mask], sparseness,
                                             nonneg=bool(nonneg), alg="hard",
                                             only_if_denser=True)
-                M_batch = (Ys_batch != 0).to(dtype=Y.dtype, device=Y.device)
+                M_batch = _support_mask_for_n_keep(Ys_batch, n_keep)
                 X_sub = X0[dense_mask].detach()
                 w_sub = w_vec[dense_mask]
                 Y2, _e2, ng2, it2, st2, gm2 = _retract_anchored_batched_torch(
@@ -683,8 +713,8 @@ def retract_anchored(target, w=0.5, *, nonneg=True, init=None, tol=None,
 
     p = X0.shape[-2]
     k = X0.shape[-1]
-    n_keep = _sparseness_n_keep(p, sparseness)
-    n_keep_cpp = 0 if (n_keep is None or n_keep >= p) else int(n_keep)
+    n_keep = _sparseness_n_keep(p, sparseness, k=k)
+    n_keep_cpp = int(n_keep) if (isinstance(n_keep, int) and 0 < n_keep < p) else 0
 
     if tol is None:
         tol = default_tol(X0.dtype)
@@ -1233,13 +1263,12 @@ def _nsa_flow_anchored(target, w=0.5, *, init=None, nonneg=True, max_iter=None, 
         n_grad += rep.n_grad
         n_energy += rep.n_energy
 
-    n_keep = _sparseness_n_keep(p, sparseness)
+    n_keep = _sparseness_n_keep(p, sparseness, k=k)
     sparse_stage = False
     if n_keep is not None and _any_column_denser(Y, n_keep):
-        q_val = float(sparseness)
-        Ys = simlr_sparseness(Y, q_val, nonneg=bool(nonneg), alg="hard",
+        Ys = simlr_sparseness(Y, sparseness, nonneg=bool(nonneg), alg="hard",
                               only_if_denser=True)
-        mask = (Ys != 0).to(Y.dtype)
+        mask = _support_mask_for_n_keep(Ys, n_keep)
         wi_last = ws[-1]
 
         def _anc_energy_sp(Yc, _w=wi_last):

@@ -439,15 +439,29 @@ def nsa_flow_signed(X, k=None, w=0.5, *, init="auto", orth="Cg", lobe=1.0,
         iters += rep2.iters
         stop, gmap = rep2.stop, rep2.grad_map
 
-    if sparseness is not None and float(sparseness) > 0.0:
-        from .project import simlr_sparseness
-        Vp_c, Vm_c = _split(W)
-        V_c = Vp_c - Vm_c
-        Vs = simlr_sparseness(V_c, float(sparseness), nonneg=False, alg="hard",
+    from .project import _resolve_simlr_n_keep, simlr_sparseness
+    Vp_c, Vm_c = _split(W)
+    V_c = Vp_c - Vm_c
+    nk_sig = _resolve_simlr_n_keep(V_c.shape[-2], sparseness, k=V_c.shape[-1])
+    if nk_sig is not None:
+        Vs = simlr_sparseness(V_c, sparseness, nonneg=False, alg="hard",
                               only_if_denser=True)
         if not torch.equal(Vs, V_c):
             W_sp = torch.cat([Vs.clamp_min(0.0), (-Vs).clamp_min(0.0)], dim=-1)
-            mask_sp = (W_sp != 0).to(W.dtype)
+            mask_half = (Vs != 0).to(W.dtype)
+            if isinstance(nk_sig, list):
+                dense_cols = torch.tensor(
+                    [nk is None or int(nk) >= V_c.shape[-2] for nk in nk_sig],
+                    dtype=torch.bool, device=W.device,
+                )
+                if bool(dense_cols.any()):
+                    mask_half = mask_half.clone()
+                    mask_half[:, dense_cols] = 1.0
+                    W_sp = torch.cat([
+                        torch.where(dense_cols.unsqueeze(0), Vp_c, Vs.clamp_min(0.0)),
+                        torch.where(dense_cols.unsqueeze(0), Vm_c, (-Vs).clamp_min(0.0)),
+                    ], dim=-1)
+            mask_sp = torch.cat([mask_half, mask_half], dim=-1)
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", RuntimeWarning)
                 rep_sp = minimise(
