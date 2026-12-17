@@ -74,7 +74,7 @@ the implementation floors the norms at ``eps``.
 import torch
 
 __all__ = ["cosine_matrix", "angle_defect", "grad_angle_defect",
-           "gram_offdiag_defect", "grad_gram_offdiag_defect"]
+           "gram_offdiag_defect", "grad_gram_offdiag_defect", "offdiag_rms"]
 
 _EPS = 1e-12
 
@@ -195,3 +195,20 @@ def grad_gram_offdiag_defect(V, eps=_EPS):
     t_ = t.unsqueeze(-1).unsqueeze(-1)
     scale = (a2 / t).unsqueeze(-1).unsqueeze(-1)
     return (4.0 / (t_ * t_)) * (V @ A - scale * V) / (1.0 - 1.0 / k)
+
+
+def offdiag_rms(Y, eps=_EPS):
+    r"""RMS off-diagonal entry of the Gram matrix of the unit-norm columns of ``Y``.
+
+    ``sqrt(angle_defect(Y, diagonal=False))``: the root-mean-square pairwise
+    cosine ``sqrt(sum_{i != j} cos_ij^2 / (k (k - 1)))``.  It is scale-free, zero
+    iff the columns are mutually orthogonal, and is the quantity
+    :func:`nsa_flow.retract_to_target` drives to a requested value.  A 2-D
+    ``[p, k]`` input returns a Python ``float``; a 3-D ``[B, p, k]`` input
+    returns a ``[B]`` tensor.  ``k == 1`` gives zero.
+    """
+    Y = torch.as_tensor(Y)
+    if not torch.is_floating_point(Y):
+        Y = Y.double()
+    out = angle_defect(Y, eps=eps, diagonal=False).clamp_min(0.0).sqrt()
+    return float(out) if Y.ndim == 2 else out

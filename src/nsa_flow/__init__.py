@@ -44,10 +44,11 @@ from .energy import (
     aligned_target,
 )
 from .angle import (angle_defect, cosine_matrix, grad_angle_defect,
-                    gram_offdiag_defect, grad_gram_offdiag_defect)
+                    gram_offdiag_defect, grad_gram_offdiag_defect, offdiag_rms)
 from .project import project_nonneg, project_scaled_stiefel, polar_factor, simlr_sparseness
 from .linalg import varimax, varimax_rotation
 from .solve import nsa_flow, NSAResult, _nsa_flow_anchored, retract_anchored
+from .target import retract_to_target
 from .reconstruct import (GramOperator, nsa_flow_data, reconstruction_fidelity,
                           grad_reconstruction_fidelity, relax_into_nonneg)
 from .signed import consolidate_supports, nsa_flow_signed, part_sparsity
@@ -76,12 +77,13 @@ __all__ = [
     "procrustes_rotation", "aligned_target",
     # orthogonality (as against orthonormality)
     "angle_defect", "cosine_matrix", "grad_angle_defect",
-    "gram_offdiag_defect", "grad_gram_offdiag_defect",
+    "gram_offdiag_defect", "grad_gram_offdiag_defect", "offdiag_rms",
     # projections & rotations
     "project_nonneg", "project_scaled_stiefel", "polar_factor", "simlr_sparseness",
     "varimax", "varimax_rotation",
     # solver
     "nsa_flow", "NSAResult", "_nsa_flow_anchored", "retract_anchored",
+    "retract_to_target",
     "nsa_flow_data", "reconstruction_fidelity", "grad_reconstruction_fidelity",
     "relax_into_nonneg", "GramOperator",
     # signed lifting: V = V+ - V-, both lobes sparse

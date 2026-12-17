@@ -359,9 +359,33 @@ The documentation includes thematic guides for layers, solvers, energy functiona
 | `subspace_fidelity(Y, X0)` | sign-blind distance to `range(X0)` |
 | `negative_mass(X0)` | how much of a target is unreachable under `Y ≥ 0` |
 | `part_sparsity(W)` / `consolidate_supports(W)` | per-lobe support diagnostics and rounding |
+| `retract_to_target(target, rms)` | anchored retraction at the smallest `w` whose component correlation (`offdiag_rms`) is within `tol` of `rms` |
+| `offdiag_rms(Y)` | RMS off-diagonal cosine of the columns of `Y` |
 | `effective_rank(Y)` | `k/(kD+1)`, in `[1,k]` |
 | `project_nonneg` / `project_scaled_stiefel` / `polar_factor` | projections |
 | `NSAFlowLinear` / `NSAFlowConv2d` / `NSAFlowLayer` | torch layers |
+
+### Choosing `w` from a target correlation (`retract_to_target`)
+
+For non-negative loadings `w` acts on an odds scale (effective penalty `w/(1-w)`), so the correlation reached by
+`retract_anchored(target, w)` is hard to guess from `w`. `retract_to_target` states the requirement as a correlation
+instead; it is opt-in and leaves `retract_anchored` and the default `w = 0.5` unchanged:
+
+```python
+from nsa_flow import retract_to_target, offdiag_rms
+Y, info = retract_to_target(loading, 0.05, nonneg=True, return_info=True)
+# info: w, achieved_rms, n_solves, status, trace   (status: converged | input_meets_target | unreachable | max_solves)
+```
+
+It returns the smallest `w` in `[0, w_max]` (`w_max <= 0.99`; `w = 1` is never run) with `|offdiag_rms(Y) - rms| <= tol`
+(default 0.01). Search: secant on `logit(w)` against `log RMS` with Illinois damping, warm-started from the previous
+solution. Cost: about 3 solves (median in the pilot `experiments/out_orth_knob_search`; the later solves are warm-started and
+cheaper). If the target is not reachable at `w_max` it returns the `w_max` solution with `status="unreachable"` and a
+`RuntimeWarning`; if the input already meets it, `status="input_meets_target"` with `w = 0`.
+
+Limitation: the target is met by one retraction of the matrix you pass. Inside an alternating fit that retracts after every
+data step, a per-call target does not give the fitted loading that correlation, because the data step undoes part of each
+retraction (`experiments/out_orth_knob_inloop`).
 
 ### High-Level Unified Interface
 
