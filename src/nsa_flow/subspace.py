@@ -59,9 +59,11 @@ class SubspaceAnchor:
 
     def __init__(self, X0, eps=1e-12):
         self.X0 = X0
-        G = X0.transpose(-2, -1) @ X0
+        chol_dt = torch.float32 if X0.dtype in (torch.float16, torch.bfloat16) else X0.dtype
+        X_c = X0.to(chol_dt) if X0.dtype != chol_dt else X0
+        G = X_c.transpose(-2, -1) @ X_c
         k = G.shape[-1]
-        eye = torch.eye(k, dtype=G.dtype, device=G.device)
+        eye = torch.eye(k, dtype=chol_dt, device=G.device)
         # ridge only if needed: a rank-deficient target has an ill-defined
         # projector, and silently returning a wrong one would be worse than
         # saying so via the flag
@@ -75,12 +77,16 @@ class SubspaceAnchor:
         # silent host round trip elsewhere; G is symmetric, so its
         # eigenvalues answer the question directly and on-device.
         self.rank_deficient = bool(symmetric_rank(G) < k)
-        self.chol = torch.linalg.cholesky(G + (eps * scale) * eye)
+        eps_eff = max(float(eps), 4.0 * float(torch.finfo(chol_dt).eps)) if chol_dt != torch.float64 else float(eps)
+        self.chol = torch.linalg.cholesky(G + (eps_eff * scale) * eye)
 
     def project(self, Y):
         """``P Y`` -- the component of ``Y`` inside ``range(X0)``."""
         rhs = self.X0.transpose(-2, -1) @ Y
-        coef = torch.cholesky_solve(rhs, self.chol)
+        if rhs.dtype != self.chol.dtype:
+            coef = torch.cholesky_solve(rhs.to(self.chol.dtype), self.chol).to(Y.dtype)
+        else:
+            coef = torch.cholesky_solve(rhs, self.chol)
         return self.X0 @ coef
 
 

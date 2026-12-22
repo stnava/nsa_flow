@@ -203,7 +203,10 @@ def _build_K(S, Y, th):
     D = torch.diag_embed(torch.diagonal(SY))
     K = torch.cat([torch.cat([-D, L.transpose(0, 1)], 1),
                    torch.cat([L, th * SS], 1)], 0)
-    return torch.linalg.solve(K, torch.eye(2 * m, dtype=S.dtype, device=S.device))
+    solve_dt = torch.float32 if S.dtype in (torch.float16, torch.bfloat16) else S.dtype
+    eye_2m = torch.eye(2 * m, dtype=solve_dt, device=S.device)
+    M = torch.linalg.solve(K.to(solve_dt), eye_2m)
+    return M.to(S.dtype) if M.dtype != S.dtype else M
 
 
 def _cauchy_point(x, g, lo, hi, H, max_breakpoints=512):
@@ -340,7 +343,10 @@ def _subspace_min_tensor(x, g, x_cp, c, free_f, lo, hi, W, M, th, m):
         v = M @ (Wf.transpose(0, 1) @ r)
         N = torch.eye(W.shape[1], dtype=x.dtype, device=x.device) \
             - (M @ (Wf.transpose(0, 1) @ Wf)) / th
-        v = torch.linalg.solve(N, v)
+        if x.dtype in (torch.float16, torch.bfloat16):
+            v = torch.linalg.solve(N.float(), v.float()).to(x.dtype)
+        else:
+            v = torch.linalg.solve(N, v)
         d_hat = -(r / th) - (Wf @ v) / (th * th)
     d_hat = d_hat * free_f
     tiny = float(torch.finfo(x.dtype).tiny)

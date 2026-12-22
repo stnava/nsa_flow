@@ -1,6 +1,19 @@
-# What next — decision memo (updated 2026-12-22, v3.12.0)
+# What next — decision memo (updated 2026-12-22, v3.12.1)
 
 ## Done since the 2026-09-19 memo
+- **CUDA simulator battery & CUDA `float16`/`bfloat16` cuSOLVER fixes (2026-12-22, v3.12.1):**
+  added `tests/test_cuda_simulator.py` (26 tests combining PyTorch `FakeTensorMode('cuda:0')`
+  sync-free graph-capture checks with an autograd-preserving `__torch_dispatch__` `CudaSimulator`
+  enforcing strict `cuda:0` vs `cpu` device matching, zero `.cpu()` host fallbacks, D2H sync
+  bounds, and cuSOLVER `float16`/`bfloat16` `RuntimeError` constraints). Fixed three CUDA AMP
+  (`float16`/`bfloat16`) defects caught by the simulator: (1) promoted `float16`/`bfloat16`
+  inputs to `float32` inside `fractional_whiten` and `polar_factor` (`nsa_flow/project.py`) so
+  `torch.linalg.qr`/`eigh` never fail on cuSOLVER or overflow in `Z'Z`; (2) promoted the
+  `2m x 2m` `torch.linalg.solve` calls in `_build_K` and `_subspace_min_tensor`
+  (`nsa_flow/lbfgsb.py`) to `float32` on half/bf16 so cuSOLVER `lu_cuda` errors no longer trigger
+  silent `self.reset()` curvature memory loss; (3) promoted the `k x k` Cholesky factorisation in
+  `SubspaceAnchor` (`nsa_flow/subspace.py`) to `float32` on half/bf16. All 822 CPU + MPS + CUDA
+  simulator tests pass.
 - **Closed-form fractional whitening & cross-device CPU/MPS/CUDA speedups (2026-12-22, v3.12.0):**
   - `fractional_whiten` (`nsa_flow/project.py`, exported at top level): closed-form fractional
     (power) whitening on unconstrained 2-D `[n, k]` and 3-D `[B, n, k]` matrices with explicit

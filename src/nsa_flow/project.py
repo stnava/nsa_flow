@@ -478,12 +478,21 @@ def polar_factor(Y, eps=1e-30):
     so that a numerically rank-deficient input degrades gracefully rather than
     producing ``inf``.  On MPS when gradients are not required, uses the 6-step
     Cholesky-Halley iteration (5-13x faster than Jacobi ``eigh`` with zero D2H syncs).
+    Half/bfloat16 inputs promote to float32 internally so cuSOLVER/Cholesky never
+    fail or overflow in ``Y'Y``.
     """
-    if (Y.device.type == "mps"
-            and not (torch.is_grad_enabled() and Y.requires_grad)
-            and Y.shape[-1] > 1):
-        return _polar_cholesky_halley_no_grad(Y)
-    return _PolarFactor.apply(Y, eps)
+    orig_dtype = Y.dtype
+    if orig_dtype in (torch.float16, torch.bfloat16):
+        Y_work = Y.float()
+    else:
+        Y_work = Y
+    if (Y_work.device.type == "mps"
+            and not (torch.is_grad_enabled() and Y_work.requires_grad)
+            and Y_work.shape[-1] > 1):
+        out = _polar_cholesky_halley_no_grad(Y_work)
+    else:
+        out = _PolarFactor.apply(Y_work, eps)
+    return out.to(orig_dtype) if out.dtype != orig_dtype else out
 
 
 def _small_svd_on_device(R):
@@ -749,8 +758,11 @@ def fractional_whiten(Z, w=0.5, *, scale="preserve", rtol=None,
     if scale not in ("preserve", "polar", "raw"):
         raise ValueError(f"scale must be 'preserve', 'polar', or 'raw'; got {scale!r}")
 
+    orig_dtype = Z.dtype
+    work_dtype = torch.float32 if orig_dtype in (torch.float16, torch.bfloat16) else orig_dtype
+
     if rtol is None:
-        rtol_f = 1e-12 if Z.dtype == torch.float64 else max(1e-6, 16.0 * float(torch.finfo(Z.dtype).eps))
+        rtol_f = 1e-12 if work_dtype == torch.float64 else max(1e-6, 16.0 * float(torch.finfo(orig_dtype).eps))
     else:
         rtol_f = float(rtol)
         if not (math.isfinite(rtol_f) and rtol_f >= 0.0):
@@ -780,12 +792,14 @@ def fractional_whiten(Z, w=0.5, *, scale="preserve", rtol=None,
         all_fin = bool(fin_lane.all().tolist()) if Z.device.type != "cpu" else bool(fin_lane.all())
         if not all_fin:
             raise ValueError("fractional_whiten: input contains non-finite values")
-        Z_work = Z
+        Z_work = Z if orig_dtype == work_dtype else Z.to(work_dtype)
     else:
-        Z_work = torch.where(fin_lane.unsqueeze(-1).unsqueeze(-1), Z, torch.zeros_like(Z))
+        Z_clean = torch.where(fin_lane.unsqueeze(-1).unsqueeze(-1), Z, torch.zeros_like(Z))
+        Z_work = Z_clean if orig_dtype == work_dtype else Z_clean.to(work_dtype)
 
     sink = {} if (return_info or allow_infeasible) else None
-    Y = _FractionalWhitenFn.apply(Z_work, wf, scale, rtol_f, sink)
+    Y_work = _FractionalWhitenFn.apply(Z_work, wf, scale, rtol_f, sink)
+    Y = Y_work.to(orig_dtype) if Y_work.dtype != orig_dtype else Y_work
 
     if allow_infeasible:
         live_dirs = sink["live_directions"] & fin_lane.unsqueeze(-1)
@@ -798,7 +812,8 @@ def fractional_whiten(Z, w=0.5, *, scale="preserve", rtol=None,
     if not return_info:
         return Y
 
-    sigs = torch.where(fin_lane.unsqueeze(-1), sink["singular_values"], torch.zeros_like(sink["singular_values"]))
+    sigs_raw = sink["singular_values"].to(orig_dtype)
+    sigs = torch.where(fin_lane.unsqueeze(-1), sigs_raw, torch.zeros_like(sigs_raw))
     dropped = ~live_dirs
     return Y, {
         "live_directions": live_dirs,
