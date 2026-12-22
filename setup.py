@@ -5,7 +5,7 @@ from setuptools import setup
 try:
     from torch.utils.cpp_extension import CppExtension, BuildExtension
 
-    extra_compile_args = ["-O3"]
+    extra_compile_args = ["-O3", "-fno-math-errno", "-fno-trapping-math"]
     extra_link_args = []
     if sys.platform == "darwin":
         extra_compile_args += ["-stdlib=libc++", "-mmacosx-version-min=10.15"]

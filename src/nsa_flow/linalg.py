@@ -53,7 +53,7 @@ import math
 
 import torch
 
-__all__ = ["jacobi_eigh", "safe_eigh", "top_k_eigenvectors",
+__all__ = ["jacobi_eigh", "safe_eigh", "jacobi_svd_small", "top_k_eigenvectors",
            "leading_eigenvectors", "symmetric_rank",
            "varimax_rotation", "varimax"]
 
@@ -73,6 +73,24 @@ def _round_robin(n):
         rounds.append([(a, b) for a, b in pairs if a < n and b < n and a != b])
         idx = [idx[0]] + [idx[-1]] + idx[1:-1]
     return rounds
+
+
+_ROUND_INDICES_CACHE = {}
+
+
+def _cached_round_indices(n, device):
+    """Cached ``(P, Q)`` index tensors per ``(n, device)`` to avoid per-call H2D uploads."""
+    key = (n, device)
+    cached = _ROUND_INDICES_CACHE.get(key)
+    if cached is None:
+        rounds = _round_robin(n)
+        cached = [
+            (torch.tensor([p for p, _ in pairs], dtype=torch.long, device=device),
+             torch.tensor([q for _, q in pairs], dtype=torch.long, device=device))
+            for pairs in rounds if pairs
+        ]
+        _ROUND_INDICES_CACHE[key] = cached
+    return cached
 
 
 def jacobi_eigh(A, sweeps=12, tol=None):
@@ -123,12 +141,7 @@ def jacobi_eigh(A, sweeps=12, tol=None):
 
     tiny = torch.finfo(dtype).tiny
     tol_sq = tol * tol
-    rounds = _round_robin(n)
-    round_indices = [
-        (torch.tensor([p for p, _ in pairs], dtype=torch.long, device=device),
-         torch.tensor([q for _, q in pairs], dtype=torch.long, device=device))
-        for pairs in rounds if pairs
-    ]
+    round_indices = _cached_round_indices(n, device)
     for sw in range(sweeps):
         # On accelerators a D2H sync costs ~50x a small-matrix Jacobi sweep;
         # n==2 converges in 1 sweep and n>=3 typically in 4-6 sweeps, so defer
@@ -196,6 +209,94 @@ def safe_eigh(A):
         return torch.linalg.eigh(A)
     except (NotImplementedError, RuntimeError):
         return jacobi_eigh(A)
+
+
+def jacobi_svd_small(R, sweeps=12, tol=None):
+    r"""On-device one-sided Jacobi SVD ``R = U diag(s) V'`` for small ``[..., m, k]`` (``m >= k``).
+
+    Used on accelerators without native ``torch.linalg.svd`` (e.g. MPS) after a
+    native QR reduction ``Z = Q R`` so singular values are obtained directly from
+    orthogonalised column norms **without** forming ``R'R`` or squaring ``cond(Z)``.
+    Returns ``(U, s, Vh)`` with ``s`` descending, matching ``torch.linalg.svd(..., full_matrices=False)``.
+    """
+    m, k = R.shape[-2], R.shape[-1]
+    batch_shape = R.shape[:-2]
+    dtype, device = R.dtype, R.device
+    if k == 0 or R.numel() == 0:
+        U_e = torch.empty((*batch_shape, m, k), dtype=dtype, device=device)
+        s_e = torch.empty((*batch_shape, k), dtype=dtype, device=device)
+        Vh_e = torch.empty((*batch_shape, k, k), dtype=dtype, device=device)
+        return U_e, s_e, Vh_e
+
+    W = R.clone()
+    V = torch.eye(k, dtype=dtype, device=device)
+    if batch_shape:
+        V = V.expand(*batch_shape, k, k).clone()
+    tiny = torch.finfo(dtype).tiny
+    if k == 1:
+        s = torch.linalg.vector_norm(W, dim=-2)
+        e0 = torch.zeros_like(W)
+        if m > 0:
+            e0[..., 0, 0] = 1.0
+        U = torch.where(s.unsqueeze(-2) > tiny, W / s.clamp_min(tiny).unsqueeze(-2), e0)
+        return U, s, V.transpose(-2, -1)
+
+    if tol is None:
+        tol = torch.finfo(dtype).eps * 10.0
+    tol_sq = tol * tol
+    round_indices = _cached_round_indices(k, device)
+
+    for sw in range(sweeps):
+        check_conv = (
+            device.type == "cpu"
+            or (k <= 2 and sw >= 1)
+            or (k > 2 and (sw >= 4 and sw % 2 == 0))
+        )
+        if check_conv:
+            G = W.transpose(-2, -1) @ W
+            dG = torch.diagonal(G, dim1=-2, dim2=-1)
+            off = (G - torch.diag_embed(dG)).pow(2).sum(dim=(-2, -1))
+            tot = G.pow(2).sum(dim=(-2, -1))
+            need = (off > tol_sq * tot).any()
+            if not (need.tolist() if device.type != "cpu" else bool(need)):
+                break
+        for P, Q in round_indices:
+            wp, wq = W[..., :, P], W[..., :, Q]
+            app = (wp * wp).sum(dim=-2)
+            aqq = (wq * wq).sum(dim=-2)
+            apq = (wp * wq).sum(dim=-2)
+
+            safe_apq = torch.where(apq.abs() <= tiny, torch.ones_like(apq), apq)
+            theta = (aqq - app) / (2.0 * safe_apq)
+            sgn = torch.where(theta >= 0.0, torch.ones_like(theta), -torch.ones_like(theta))
+            t = sgn / (theta.abs() + torch.sqrt(theta * theta + 1.0))
+            t = torch.where(apq.abs() <= tiny, torch.zeros_like(t), t)
+            c = 1.0 / torch.sqrt(t * t + 1.0)
+            s = t * c
+
+            c_col = c.unsqueeze(-2)
+            s_col = s.unsqueeze(-2)
+            W[..., :, P] = c_col * wp - s_col * wq
+            W[..., :, Q] = s_col * wp + c_col * wq
+
+            vp, vq = V[..., :, P], V[..., :, Q]
+            V[..., :, P] = c_col * vp - s_col * vq
+            V[..., :, Q] = s_col * vp + c_col * vq
+
+    sig = torch.linalg.vector_norm(W, dim=-2)
+    order = torch.argsort(sig, dim=-1, descending=True)
+    sig_sorted = torch.gather(sig, -1, order).contiguous()
+    W_sorted = torch.gather(W, -1, order.unsqueeze(-2).expand_as(W)).contiguous()
+    V_sorted = torch.gather(V, -1, order.unsqueeze(-2).expand_as(V)).contiguous()
+    eye_mk = torch.eye(m, k, dtype=dtype, device=device)
+    if batch_shape:
+        eye_mk = eye_mk.expand(*batch_shape, m, k)
+    U_sorted = torch.where(
+        sig_sorted.unsqueeze(-2) > tiny,
+        W_sorted / sig_sorted.clamp_min(tiny).unsqueeze(-2),
+        eye_mk,
+    )
+    return U_sorted, sig_sorted, V_sorted.transpose(-2, -1).contiguous()
 
 
 def symmetric_rank(A, rtol=None):
@@ -298,8 +399,8 @@ def top_k_eigenvectors(k, S=None, X=None, seed=0, max_dense=None):
 
 
 def _has_native_eigh(ref):
-    """Is ``torch.linalg.eigh`` implemented for this device?  Probed once."""
-    key = ref.device.type
+    """Is ``torch.linalg.eigh`` implemented for this device and dtype?  Probed once."""
+    key = (ref.device.type, ref.dtype)
     if key not in _NATIVE_EIGH:
         try:
             torch.linalg.eigh(torch.eye(2, dtype=ref.dtype, device=ref.device))
@@ -434,23 +535,46 @@ def varimax_rotation(E, normalize=True, eps=1e-6, max_iter=100):
     R = eye.clone()
     d_prev = 0.0
     saddle_tol = 1e-11 * float(p)
-    for _ in range(max_iter):
+    on_accel = (E.device.type != "cpu")
+    use_ns_polar = on_accel and not _has_native_eigh(E)
+    x_norm2_tol = (1e-11 * float(X.pow(2).sum())) if not on_accel else (1e-11 * X.pow(2).sum())
+    check_every = 8 if on_accel else 1
+    for it in range(max_iter):
         Z = X @ R
         col_mean_sq = Z.pow(2).sum(dim=-2, keepdim=True) / float(p)
         B = X.transpose(-2, -1) @ (Z.pow(3) - Z * col_mean_sq)
-        R_new = _polar_orthogonal(B)
-        d = float((B * R_new).sum())
-        if d <= saddle_tol and d <= 1e-11 * float(X.pow(2).sum()):
-            R_esc, moved = _kaiser_saddle_escape(X, R)
-            if moved:
-                R = R_esc
-                d_prev = 0.0
-                continue
-            break
-        R = R_new
-        if d <= d_prev * (1.0 + eps):
-            break
-        d_prev = d
+        if use_ns_polar and it > 0:
+            Q = B / B.norm().clamp_min(tiny)
+            for _ in range(10):
+                Q = Q @ (1.5 * eye - 0.5 * (Q.transpose(-2, -1) @ Q))
+            R_new = Q
+        else:
+            R_new = _polar_orthogonal(B)
+        if it == 0 or ((it + 1) % check_every == 0) or (it == max_iter - 1):
+            if on_accel:
+                d_t = (B * R_new).sum()
+                is_sad_t = ((d_t <= saddle_tol) & (d_t <= x_norm2_tol)).to(B.dtype)
+                d, is_sad_f = torch.stack([d_t, is_sad_t]).tolist()
+                is_saddle = is_sad_f > 0.5
+            else:
+                d = float((B * R_new).sum())
+                is_saddle = (d <= saddle_tol and d <= x_norm2_tol)
+            if is_saddle:
+                R_esc, moved = _kaiser_saddle_escape(X, R)
+                if moved:
+                    R = R_esc
+                    d_prev = 0.0
+                    continue
+                break
+            R = R_new
+            if d <= d_prev * (1.0 + eps):
+                break
+            d_prev = d
+        else:
+            R = R_new
+    if use_ns_polar:
+        # Final orthogonal polish to guarantee R in O(k) even if last B was near-singular
+        R = _polar_orthogonal(R)
     return R
 
 

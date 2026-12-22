@@ -1,6 +1,39 @@
-# What next — decision memo (updated 2026-12-01, v3.10.0)
+# What next — decision memo (updated 2026-12-22, v3.12.0)
 
 ## Done since the 2026-09-19 memo
+- **Closed-form fractional whitening & cross-device CPU/MPS/CUDA speedups (2026-12-22, v3.12.0):**
+  - `fractional_whiten` (`nsa_flow/project.py`, exported at top level): closed-form fractional
+    (power) whitening on unconstrained 2-D `[n, k]` and 3-D `[B, n, k]` matrices with explicit
+    `scale="preserve"` (1-homogeneous `Z (Z'Z / bar_lambda)^(-w/2)`), `"polar"` (0-homogeneous,
+    matching `polar_factor(Z)` to `< 1e-12` at `w = 1`), and `"raw"` modes; adaptive `k x k`
+    Gram `safe_eigh` (`cond(Z) <= 1e3` float64 / `<= 10` float32, `n > 2k`) vs on-device
+    `QR + k x k Jacobi SVD` (`< 1e-10` polar error up to `cond(Z) = 1e6`, zero `.cpu()` fallback
+    on MPS); `rtol` live-direction filtering (`live_directions`, `dropped_directions`, `n_live`,
+    `n_dropped`, `feasible`, `route`); and custom Daleckii–Krein divided-difference autograd
+    backward with midpoint Taylor limit (verified by `gradcheck` at separated, `1e-8`-gap, and
+    exact repeated singular values). Measured on `4536 x 6` float64 CPU: `0.197–0.227 ms` vs
+    `3.48–11.37 ms` for `retract_anchored` (`17.7–50.2x` CPU speedup; `4.5–9.3x` on MPS;
+    `11.4x` on batched `32 x 2000 x 16`).
+  - MPS & accelerator linear algebra (`nsa_flow/project.py`, `nsa_flow/linalg.py`): 6-step
+    Cholesky-Halley `polar_factor` on MPS when gradients are not required (`8.86 ms` vs `68.1 ms`
+    Jacobi on `16 x 1000 x 24`, `7.7x` faster, `rel_err = 2.6e-7` vs float64 CPU, 0 D2H syncs);
+    on-device one-sided `jacobi_svd_small`; cached `(n, device)` round-robin permutation tensors
+    in `jacobi_eigh`; `(device.type, dtype)`-keyed `_NATIVE_EIGH`; and Newton-Schulz GPA polish in
+    `varimax_rotation` (`1,923.6 ms -> 158.3 ms` on MPS `2000 x 10`, `12.1x` faster).
+  - Torch layers (`nsa_flow/layers.py`): fixed MPS `TypeError` crash (`M.double()`) in
+    `NSAFlowLinear`, `NSAFlowConv2d`, `NSAFlowLayer`, and `project_()`; added warm-started
+    `retract_anchored` caching across consecutive training steps for `w < 0.88` while keeping
+    cold-start evaluations bit-identical to `nsa_flow(..., mode="anchored")`.
+  - Native C++ & GPU solver optimizations (`nsa_flow/_native/lbfgsb_cpu.cpp`, `nsa_flow/solve.py`,
+    `nsa_flow/reconstruct.py`, `nsa_flow/signed.py`): native C++ per-column `n_keep_cols`
+    vector-sparseness stage 2 (`224.2 ms -> 72.3 ms`, `3.10x` speedup on `16 x 2000 x 6`,
+    `rel_fro_diff = 2.9e-16` vs v3.11.0); `cblas_syrk` / `cblas_gemm` for `k > 8` and `subspace`
+    fidelity plus incremental `O(m n)` `SY/SS` updates (`1.10–1.16x`, `rel_fro_diff <= 8.3e-10`
+    vs v3.11.0, `0.0` on `k <= 8`); reduced per-step D2H syncs in `_retract_anchored_batched_torch`
+    (`rel_fro_diff = 0.0`); fused single-pass data & Gram evaluation in `reconstruct.py` and
+    `signed.py` (`1.96x` per value+grad evaluation on MPS). New test battery
+    `tests/test_spectral_power_and_speedups.py` (all CPU + MPS tests green; `nsa-flow-bench check`
+    green).
 - **Projected subspace step in L-BFGS-B (2026-12-01, v3.10.0):** `_subspace_min_tensor`
   (`nsa_flow/lbfgsb.py`) and `lbfgsb_direction_core` (`nsa_flow/_native/lbfgsb_cpu.cpp`) now project
   the subspace minimiser onto the box and keep it when the step from `x` is a descent direction,

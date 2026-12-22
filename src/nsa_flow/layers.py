@@ -238,12 +238,27 @@ class _NSAMixin:
         use_solver = (op == "solver") or (op == "auto" and is_nonneg)
 
         if use_solver:
-            from .solve import nsa_flow
+            from .solve import nsa_flow, retract_anchored
             W_base = F.softplus(W) if self.nonneg in ("softplus", "soft") else W
             M = self._pk_view(W_base.detach())
-            res = nsa_flow(M.double(), w=self.w, mode="anchored", fidelity="anchor",
-                           nonneg=is_nonneg)
-            Y = res.Y.to(W.dtype)
+            if M.is_cpu:
+                M_solve = M.double()
+            elif M.dtype in (torch.float16, torch.bfloat16):
+                M_solve = M.float()
+            else:
+                M_solve = M
+            warm_key = (M_solve.shape, M_solve.device, M_solve.dtype, bool(is_nonneg), self.w)
+            prev = getattr(self, "_warm_solver_cache", None)
+            init_y = prev[1] if (prev is not None and prev[0] == warm_key and self.w < 0.88) else None
+            if init_y is None or self.w >= 0.88:
+                Y_sol = nsa_flow(
+                    M_solve, w=self.w, mode="anchored", fidelity="anchor", nonneg=is_nonneg
+                ).Y
+            else:
+                Y_sol = retract_anchored(M_solve, w=self.w, nonneg=is_nonneg, init=init_y)
+            if self.w < 0.88:
+                self._warm_solver_cache = (warm_key, Y_sol.detach())
+            Y = Y_sol.to(W.dtype)
             W_eff = self._pk_unview(Y, W)
             if self.training:
                 # Straight-Through Estimator (STE): forward pass uses the exact
@@ -278,10 +293,17 @@ class _NSAMixin:
         w = self.w if w is None else float(w)
         is_nonneg = self.nonneg not in (None, False, "none")
         M = self._pk_view(self.weight.detach())
-        res = nsa_flow(M.double(), w=w, mode="anchored", fidelity="anchor",
+        if M.is_cpu:
+            M_solve = M.double()
+        elif M.dtype in (torch.float16, torch.bfloat16):
+            M_solve = M.float()
+        else:
+            M_solve = M
+        res = nsa_flow(M_solve, w=w, mode="anchored", fidelity="anchor",
                        nonneg=is_nonneg, **kwargs)
         if res.stop_reason != "skipped":
             self.weight.copy_(self._pk_unview(res.Y.to(self.weight.dtype), self.weight))
+            self._warm_solver_cache = None
         return res
 
     def _effective_cached(self, W):
@@ -512,8 +534,15 @@ class NSAFlowLayer(nn.Module):
         if use_solver:
             from .solve import retract_anchored
             Y_base = F.softplus(Y) if self.nonneg in ("softplus", "soft") else Y
+            Y_det = Y_base.detach()
+            if Y_det.is_cpu:
+                Y_solve = Y_det.double()
+            elif Y_det.dtype in (torch.float16, torch.bfloat16):
+                Y_solve = Y_det.float()
+            else:
+                Y_solve = Y_det
             Y_eff = retract_anchored(
-                Y_base.detach().double(), w=self.w, nonneg=is_nonneg,
+                Y_solve, w=self.w, nonneg=is_nonneg,
             ).to(Y.dtype)
             if self.training:
                 return Y_base + (Y_eff - Y_base).detach()

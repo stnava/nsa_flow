@@ -316,8 +316,12 @@ def _retract_anchored_batched_torch(X0, w_vec, *, nonneg=True, init=None,
     n_grad = torch.ones(B, dtype=torch.int64, device=device) if return_stats else None
     iters = torch.zeros(B, dtype=torch.int64, device=device) if return_stats else None
     active = (gmap > tol) & (denom > 0)
-    stops = (["grad_map" if not a else "max_iter" for a in active.tolist()]
-             if return_stats else None)
+    # On-device stop codes: 0=max_iter, 1=grad_map, 2=plateau, 3=line_search
+    stop_code = (
+        torch.where(active, torch.zeros(B, dtype=torch.int64, device=device),
+                    torch.ones(B, dtype=torch.int64, device=device))
+        if return_stats else None
+    )
 
     gn = g.pow(2).sum((-2, -1)).sqrt().clamp_min(tiny)
     t_bb = (1.0 / gn).clamp(1e-12, 1e12)
@@ -345,8 +349,8 @@ def _retract_anchored_batched_torch(X0, w_vec, *, nonneg=True, init=None,
 
         min_d2 = eps_sq * Y.pow(2).sum((-2, -1))
 
-        # First trial (t_bb) succeeds almost always: evaluate value + gradient together
-        # so accepted lanes need no second _vg call after the line search.
+        # First trial (t_bb) succeeds on >92% of steps: evaluate value + gradient together
+        # and gate all backtracking / stall / recompute branches behind ONE boolean check.
         Y_try0 = Y - t_bb.reshape(B, 1, 1) * g
         if nonneg:
             Y_try0 = Y_try0.clamp_min(0.0)
@@ -359,56 +363,61 @@ def _retract_anchored_batched_torch(X0, w_vec, *, nonneg=True, init=None,
         Y_acc = torch.where(ok0_3, Y_try0, Y)
         E_acc = torch.where(ok0, E_try0, E)
         g_acc = torch.where(ok0_3, g_try0, g)
-        accepted = (~active) | ok0
-        exhausted = active & (~ok0) & (d2_0 <= min_d2)
-        need = active & (~accepted) & (~exhausted)
 
-        if _flag_true(need.any()):
-            t_cur = torch.where(need, t_bb * 0.5, t_bb)
-            for _ in range(29):
-                need = active & (~accepted) & (~exhausted)
-                if not _flag_true(need.any()):
-                    break
-                Y_try = Y - t_cur.reshape(B, 1, 1) * g
-                if nonneg:
-                    Y_try = Y_try.clamp_min(0.0)
-                if mask_t is not None:
-                    Y_try = Y_try * mask_t
-                d2 = (Y_try - Y).pow(2).sum((-2, -1))
-                too_small = need & (d2 <= min_d2)
-                exhausted = exhausted | too_small
-                eval_lanes = need & (~too_small)
-                if not _flag_true(eval_lanes.any()):
-                    break
-                E_try, _ = _vg(Y_try)
-                ok = eval_lanes & torch.isfinite(E_try) & (E_try <= E - sigma * d2 / t_cur)
-                if _flag_true(ok.any()):
-                    ok3 = ok.reshape(B, 1, 1)
-                    Y_acc = torch.where(ok3, Y_try, Y_acc)
-                    E_acc = torch.where(ok, E_try, E_acc)
-                    accepted = accepted | ok
-                t_cur = torch.where(active & (~accepted) & (~exhausted), t_cur * 0.5, t_cur)
+        any_fail0 = active & (~ok0)
+        used_bt_flag = False
+        if _flag_true(any_fail0.any()):
+            accepted = (~active) | ok0
+            exhausted = any_fail0 & (d2_0 <= min_d2)
+            need = any_fail0 & (~exhausted)
+            if _flag_true(need.any()):
+                t_cur = torch.where(need, t_bb * 0.5, t_bb)
+                for _ in range(29):
+                    need = active & (~accepted) & (~exhausted)
+                    if not _flag_true(need.any()):
+                        break
+                    Y_try = Y - t_cur.reshape(B, 1, 1) * g
+                    if nonneg:
+                        Y_try = Y_try.clamp_min(0.0)
+                    if mask_t is not None:
+                        Y_try = Y_try * mask_t
+                    d2 = (Y_try - Y).pow(2).sum((-2, -1))
+                    too_small = need & (d2 <= min_d2)
+                    exhausted = exhausted | too_small
+                    eval_lanes = need & (~too_small)
+                    if not _flag_true(eval_lanes.any()):
+                        break
+                    E_try, _ = _vg(Y_try)
+                    ok = eval_lanes & torch.isfinite(E_try) & (E_try <= E - sigma * d2 / t_cur)
+                    if _flag_true(ok.any()):
+                        ok3 = ok.reshape(B, 1, 1)
+                        Y_acc = torch.where(ok3, Y_try, Y_acc)
+                        E_acc = torch.where(ok, E_try, E_acc)
+                        accepted = accepted | ok
+                        used_bt_flag = True
+                    t_cur = torch.where(active & (~accepted) & (~exhausted), t_cur * 0.5, t_cur)
 
-        stalled = active & (~accepted)
-        if _flag_true(stalled.any()):
+            stalled = active & (~accepted)
             if return_stats:
-                st_idx = torch.nonzero(stalled, as_tuple=False).flatten()
-                for b, gm_b in zip(st_idx.tolist(), gmap[st_idx].tolist()):
-                    stops[b] = "plateau" if gm_b <= stall_cap else "line_search"
+                stall_code = torch.where(
+                    gmap <= stall_cap,
+                    torch.full_like(stop_code, 2),
+                    torch.full_like(stop_code, 3),
+                )
+                stop_code = torch.where(stalled, stall_code, stop_code)
             active = active & (~stalled)
-        if not _flag_true(active.any()):
-            break
+            if not _flag_true(active.any()):
+                break
 
-        # Recompute _vg(Y) only if any remaining active lane accepted a backtracked step (ls >= 1)
-        used_bt = active & (~ok0)
         Y_prev = Y
         g_prev = g
         act3 = active.reshape(B, 1, 1)
         Y = torch.where(act3, Y_acc, Y)
-        if _flag_true(used_bt.any()):
+        if used_bt_flag:
             E_new, g_new = _vg(Y)
-            E = torch.where(active, E_new, E)
-            g = torch.where(act3, g_new, g)
+            used_bt = active & (~ok0)
+            E = torch.where(used_bt, E_new, torch.where(active, E_acc, E))
+            g = torch.where(used_bt.reshape(B, 1, 1), g_new, torch.where(act3, g_acc, g))
         else:
             E = torch.where(active, E_acc, E)
             g = torch.where(act3, g_acc, g)
@@ -434,30 +443,23 @@ def _retract_anchored_batched_torch(X0, w_vec, *, nonneg=True, init=None,
             g_pat = gmap.clone()
             g_best = gmap.clone()
 
-        active_next = active & (~conv) & (~plat)
         if return_stats:
-            has_conv, has_plat, has_active = torch.stack([
-                conv.any(), plat.any(), active_next.any()
-            ]).tolist()
-            if has_conv:
-                for b in torch.nonzero(conv, as_tuple=False).flatten().tolist():
-                    stops[b] = "grad_map"
-            if has_plat:
-                for b in torch.nonzero(plat, as_tuple=False).flatten().tolist():
-                    stops[b] = "plateau"
-            active = active_next
-        else:
-            active = active_next
-            if device.type == "cpu" or (it % 4 == 0) or (it == max_iter):
-                has_active = _flag_true(active.any())
+            stop_code = torch.where(conv, torch.ones_like(stop_code), stop_code)
+            stop_code = torch.where(plat, torch.full_like(stop_code, 2), stop_code)
+
+        active = active & (~conv) & (~plat)
+        if device.type == "cpu" or (it in (1, 2, 4)) or (it % 4 == 0) or (it == max_iter):
+            has_active = _flag_true(active.any())
 
     if not return_stats:
         return Y, None, None, None, None, None
+    code_map = ("max_iter", "grad_map", "plateau", "line_search")
+    stops = [code_map[c] for c in stop_code.tolist()]
     return (Y, E.tolist(), n_grad.tolist(), iters.tolist(), stops, gmap.tolist())
 
 
 def _retract_anchored_2d_core(X0, wf, *, nonneg, init, tol, max_iter, orth,
-                              fidelity, sparseness, n_keep, n_keep_cpp, return_info):
+                              fidelity, sparseness, n_keep, n_keep_cpp, n_keep_vec_cpp, return_info):
     """Core 2-D ``[p, k]`` retraction assuming finite/validated ``X0`` and ``wf``."""
     k = X0.shape[-1]
     if (fidelity == "anchor" and orth in ("D", "Cg")
@@ -482,8 +484,8 @@ def _retract_anchored_2d_core(X0, wf, *, nonneg, init, tol, max_iter, orth,
                 if init_t.shape != X0.shape:
                     raise ValueError(f"init shape {tuple(init_t.shape)} != target shape {tuple(X0.shape)}")
             Y, _f, n_grad, _n_fun, iters, stop, gmap, sparse_stage, need_tie = _native.retract_anchored_cpu(
-                X0.detach(), init_t, wf, bool(nonneg), orth, tol, int(max_iter), 10, None, n_keep_cpp)
-            if (need_tie and n_keep_cpp > 0) or (isinstance(n_keep, list) and _any_column_denser(Y, n_keep)):
+                X0.detach(), init_t, wf, bool(nonneg), orth, tol, int(max_iter), 10, None, n_keep_cpp, n_keep_vec_cpp)
+            if need_tie and (n_keep_cpp > 0 or len(n_keep_vec_cpp) > 0):
                 Ys = simlr_sparseness(Y, sparseness, nonneg=bool(nonneg),
                                       alg="hard", only_if_denser=True)
                 mask_t = _support_mask_for_n_keep(Ys, n_keep)
@@ -527,7 +529,7 @@ def _retract_anchored_2d_core(X0, wf, *, nonneg, init, tol, max_iter, orth,
 
 def _retract_anchored_3d_core(X0, init_t, w_tensor, ws_list, *, nonneg, tol,
                               max_iter, orth, fidelity, sparseness, n_keep,
-                              n_keep_cpp, return_info):
+                              n_keep_cpp, n_keep_vec_cpp, return_info):
     """Core 3-D ``[B, p, k]`` retraction assuming finite/validated ``X0`` and weights."""
     B, p, k = X0.shape
     if B == 0:
@@ -559,14 +561,10 @@ def _retract_anchored_3d_core(X0, init_t, w_tensor, ws_list, *, nonneg, tol,
         if _native is not None and hasattr(_native, "retract_anchored_batched_cpu"):
             ws_cpp = ws_list if ws_list is not None else w_tensor.detach().cpu().double().flatten().tolist()
             Y, _es, n_grads, iters_v, stops, gmaps, sparse_stages, need_ties = _native.retract_anchored_batched_cpu(
-                X0.detach(), init_t, ws_cpp, bool(nonneg), orth, tol, int(max_iter), 10, n_keep_cpp)
+                X0.detach(), init_t, ws_cpp, bool(nonneg), orth, tol, int(max_iter), 10, n_keep_cpp, n_keep_vec_cpp)
             tie_idx = []
-            if n_keep_cpp > 0 and any(need_ties):
+            if (n_keep_cpp > 0 or len(n_keep_vec_cpp) > 0) and any(need_ties):
                 tie_idx = [b for b, t in enumerate(need_ties) if t]
-            elif isinstance(n_keep, list):
-                dense_mask = _any_column_denser(Y, n_keep)
-                if _flag_true(dense_mask.any()):
-                    tie_idx = torch.nonzero(dense_mask, as_tuple=False).flatten().tolist()
             if tie_idx:
                 Ys_tie = simlr_sparseness(Y[tie_idx], sparseness, nonneg=bool(nonneg),
                                           alg="hard", only_if_denser=True)
@@ -715,6 +713,10 @@ def retract_anchored(target, w=0.5, *, nonneg=True, init=None, tol=None,
     k = X0.shape[-1]
     n_keep = _sparseness_n_keep(p, sparseness, k=k)
     n_keep_cpp = int(n_keep) if (isinstance(n_keep, int) and 0 < n_keep < p) else 0
+    n_keep_vec_cpp = (
+        [0 if (nk is None or int(nk) <= 0 or int(nk) >= p) else int(nk) for nk in n_keep]
+        if isinstance(n_keep, list) else []
+    )
 
     if tol is None:
         tol = default_tol(X0.dtype)
@@ -750,7 +752,8 @@ def retract_anchored(target, w=0.5, *, nonneg=True, init=None, tol=None,
         Y, info = _retract_anchored_2d_core(
             X_in, wf, nonneg=nonneg, init=init_in, tol=tol, max_iter=max_iter,
             orth=orth, fidelity=fidelity, sparseness=sparseness,
-            n_keep=n_keep, n_keep_cpp=n_keep_cpp, return_info=return_info,
+            n_keep=n_keep, n_keep_cpp=n_keep_cpp, n_keep_vec_cpp=n_keep_vec_cpp,
+            return_info=return_info,
         )
         if scale is not None:
             Y = Y * scale
@@ -810,6 +813,7 @@ def retract_anchored(target, w=0.5, *, nonneg=True, init=None, tol=None,
             X_in, init_in, w_tensor, ws_list, nonneg=nonneg, tol=tol,
             max_iter=max_iter, orth=orth, fidelity=fidelity,
             sparseness=sparseness, n_keep=n_keep, n_keep_cpp=n_keep_cpp,
+            n_keep_vec_cpp=n_keep_vec_cpp,
             return_info=return_info,
         )
         if scale is not None:
@@ -865,6 +869,7 @@ def retract_anchored(target, w=0.5, *, nonneg=True, init=None, tol=None,
         X_work, init_work, w_tensor_sub, ws_list_sub, nonneg=nonneg, tol=tol,
         max_iter=max_iter, orth=orth, fidelity=fidelity,
         sparseness=sparseness, n_keep=n_keep, n_keep_cpp=n_keep_cpp,
+        n_keep_vec_cpp=n_keep_vec_cpp,
         return_info=return_info,
     )
     if scale_work is not None:

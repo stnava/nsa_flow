@@ -360,6 +360,7 @@ The documentation includes thematic guides for layers, solvers, energy functiona
 | `negative_mass(X0)` | how much of a target is unreachable under `Y ≥ 0` |
 | `part_sparsity(W)` / `consolidate_supports(W)` | per-lobe support diagnostics and rounding |
 | `retract_to_target(target, rms)` | anchored retraction at the smallest `w` whose component correlation (`offdiag_rms`) is within `tol` of `rms` |
+| `fractional_whiten(Z, w=0.5, scale=)` | closed-form fractional (power) whitening on unconstrained 2-D/3-D matrices (`"preserve"`, `"polar"`, `"raw"`) with Daleckii–Krein backward |
 | `offdiag_rms(Y)` | RMS off-diagonal cosine of the columns of `Y` |
 | `effective_rank(Y)` | `k/(kD+1)`, in `[1,k]` |
 | `project_nonneg` / `project_scaled_stiefel` / `polar_factor` | projections |
@@ -386,6 +387,25 @@ cheaper). If the target is not reachable at `w_max` it returns the `w_max` solut
 Limitation: the target is met by one retraction of the matrix you pass. Inside an alternating fit that retracts after every
 data step, a per-call target does not give the fitted loading that correlation, because the data step undoes part of each
 retraction (`experiments/out_orth_knob_inloop`).
+
+### Closed-form fractional whitening for unconstrained matrices (`fractional_whiten`)
+
+On an unconstrained matrix `Z` (`[n, k]` or `[B, n, k]`, e.g. a centred multi-view consensus), no constraint breaks
+`O(n) x O(k)` rotational symmetry, so relaxing toward Stiefel reduces to a spectral map on singular values:
+
+```python
+from nsa_flow import fractional_whiten
+
+Y = fractional_whiten(Z, w=0.5, scale="polar")                     # 0-homogeneous; exact polar_factor(Z) at w=1
+Y, info = fractional_whiten(Z, w=0.5, scale="preserve", return_info=True)
+# info: singular_values, live_directions, dropped_directions, n_live, n_dropped, route, [feasible]
+```
+
+- **Scale modes:** `"preserve"` (default, 1-homogeneous `Z (Z'Z / bar_lambda)^(-w/2)` preserving RMS singular value `bar_sigma = sqrt(bar_lambda)`), `"polar"` (0-homogeneous `(Z / bar_sigma)(Z'Z / bar_lambda)^(-w/2)`, matching `polar_factor(Z)` to `< 1e-12` at `w = 1` and `Z / bar_sigma` at `w = 0`), and `"raw"` (`U_live Sigma_live^(1-w) V_live'`).
+- **Invariances and conditioning:** `f(P Z R) = P f(Z) R` for orthogonal `P, R`, column space preserved on live directions, and `cond(f(Z)) = cond(Z)^(1-w)`.
+- **Factorisation and rank deficiency:** Uses one `k x k` Gram `safe_eigh(Z'Z)` (`route="gram_eigh"`, `~0.20 ms` on `4536 x 6` float64 CPU) when `n > 2k`, full rank, and `cond(Z) <= 1e3` (`<= 10` in float32); switches automatically to on-device `QR + k x k SVD` (`route="qr_svd"`) so `cond(Z)` is not squared at high conditioning (`< 1e-10` polar error up to `cond(Z) = 1e6` in float64) or rank deficiency. Directions with `sigma_i <= rtol * sigma_max` (`1e-12` float64, `1e-6` float32) are zeroed out of the signal span and reported in `info`.
+- **Autograd backward:** Custom Daleckii–Krein divided-difference derivative with midpoint Taylor limit at nearly equal (`1e-8`) or exact repeated singular values; differentiable everywhere at full column rank.
+- **Scope and distinction from `retract_anchored`:** `fractional_whiten` and `retract_anchored(..., nonneg=False)` produce nearly aligned columns (`cosine >= 0.9999`) but follow slightly different correlation-vs-`w` curves; they are two parameterisations, not identical dials, and single-step conditioning contraction does not by itself prevent outer alternating fits from drifting toward collinearity at small `w`. On non-negative or sparse loadings, the orthant and cardinality constraints break rotational symmetry (clamping after a polar step destroys orthogonality), so iterative `retract_anchored` remains required there.
 
 ### High-Level Unified Interface
 

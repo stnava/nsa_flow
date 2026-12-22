@@ -45,7 +45,8 @@ from .energy import (
 )
 from .angle import (angle_defect, cosine_matrix, grad_angle_defect,
                     gram_offdiag_defect, grad_gram_offdiag_defect, offdiag_rms)
-from .project import project_nonneg, project_scaled_stiefel, polar_factor, simlr_sparseness
+from .project import (project_nonneg, project_scaled_stiefel, polar_factor,
+                      fractional_whiten, simlr_sparseness)
 from .linalg import varimax, varimax_rotation
 from .solve import nsa_flow, NSAResult, _nsa_flow_anchored, retract_anchored
 from .target import retract_to_target
@@ -56,7 +57,7 @@ from .subspace import (SubspaceAnchor, negative_mass, subspace_fidelity,
                        grad_subspace_fidelity)
 from .layers import NSAFlowLinear, NSAFlowConv2d, NSAFlowLayer
 
-__version__ = "3.11.0"
+__version__ = "3.12.0"
 
 
 def __getattr__(name):
@@ -79,7 +80,7 @@ __all__ = [
     "angle_defect", "cosine_matrix", "grad_angle_defect",
     "gram_offdiag_defect", "grad_gram_offdiag_defect", "offdiag_rms",
     # projections & rotations
-    "project_nonneg", "project_scaled_stiefel", "polar_factor", "simlr_sparseness",
+    "project_nonneg", "project_scaled_stiefel", "polar_factor", "fractional_whiten", "simlr_sparseness",
     "varimax", "varimax_rotation",
     # solver
     "nsa_flow", "NSAResult", "_nsa_flow_anchored", "retract_anchored",

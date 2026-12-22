@@ -422,10 +422,33 @@ def nsa_flow_data(X, k=None, w=0.5, *, init="clamp", orth="D", max_iter=None,
     def _energy(Vv):
         return energy_of(Vv)[0]
 
+    inv_scale_k = (1.0 / (1.0 - 1.0 / k)) if k > 1 else 0.0
+    eye_k_orth = torch.eye(k, dtype=V.dtype, device=V.device) if (k > 1 and orth == "D") else None
+
     def _grad_and_energy(Vv):
-        """Fused: the fidelity and its gradient share one pass over the data."""
-        f, gf, _B = _fid_and_grad(Vv, ops, c, trS)
+        """Fused: fidelity, orthogonality, and both gradients share one data pass and one Gram V'V."""
+        f, gf, B_gram = _fid_and_grad(Vv, ops, c, trS)
         if k > 1:
+            if orth == "D":
+                t_b = B_gram.diagonal(dim1=-2, dim2=-1).sum(-1)
+                G_b = B_gram / t_b
+                d_val = (G_b - eye_k_orth / k).pow(2).sum((-2, -1)) * inv_scale_k
+                E = (1.0 - w) * f + w * d_val
+                g = (1.0 - w) * gf
+                if w != 0.0:
+                    N2 = (G_b * G_b).sum((-2, -1))
+                    g = g + (w * inv_scale_k * (4.0 / t_b)) * (Vv @ G_b - N2 * Vv)
+                return E, g
+            if orth == "Cg":
+                t_b = B_gram.diagonal(dim1=-2, dim2=-1).sum(-1).clamp_min(1e-12)
+                A_b = B_gram - torch.diag_embed(B_gram.diagonal(dim1=-2, dim2=-1))
+                a2 = A_b.pow(2).sum((-2, -1))
+                d_val = (a2 / (t_b * t_b)) * inv_scale_k
+                E = (1.0 - w) * f + w * d_val
+                g = (1.0 - w) * gf
+                if w != 0.0:
+                    g = g + (w * inv_scale_k * (4.0 / (t_b * t_b))) * (Vv @ A_b - (a2 / t_b) * Vv)
+                return E, g
             E = (1.0 - w) * f + w * orth_val(Vv)
             g = (1.0 - w) * gf
             if w != 0.0:

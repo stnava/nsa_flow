@@ -202,7 +202,7 @@ from .diagnostics import basis_report, default_tol, make_result, orth_terms, coe
 from .linalg import leading_eigenvectors, varimax
 from .optim import minimise
 from .project import project_nonneg
-from .reconstruct import (GramOperator, grad_reconstruction_fidelity,
+from .reconstruct import (GramOperator, _fid_and_grad, grad_reconstruction_fidelity,
                           reconstruction_fidelity, relax_into_nonneg)
 from .solve import NSAResult
 
@@ -328,8 +328,11 @@ def nsa_flow_signed(X, k=None, w=0.5, *, init="auto", orth="Cg", lobe=1.0,
         if k is None:
             raise ValueError("give k when init is a strategy name")
 
-        min_val = float(Xt.min())
-        col_means = float(Xt.mean(dim=0).abs().max())
+        if Xt.device.type != "cpu":
+            min_val, col_means = torch.stack([Xt.min(), Xt.mean(dim=0).abs().max()]).tolist()
+        else:
+            min_val = float(Xt.min())
+            col_means = float(Xt.mean(dim=0).abs().max())
         is_centered_or_signed = (min_val < -1e-5) or (col_means < 1e-4)
 
         if init == "auto":
@@ -398,11 +401,45 @@ def nsa_flow_signed(X, k=None, w=0.5, *, init="auto", orth="Cg", lobe=1.0,
             g = g + (w * lobe / k) * torch.cat([Vm, Vp], dim=-1)
         return g
 
+    two_k = 2 * k
+    inv_scale_2k = 1.0 / (1.0 - 1.0 / two_k) if two_k > 1 else 0.0
+    eye_2k = torch.eye(two_k, dtype=W.dtype, device=W.device) if (two_k > 1 and orth == "D") else None
+
     def _energy(Wv):
         return parts_energy(Wv)[0]
 
     def _grad_and_energy(Wv):
-        return parts_energy(Wv)[0], parts_grad(Wv)
+        """Fused single-pass data fidelity + single-Gram orthogonality evaluation."""
+        Vp, Vm = _split(Wv)
+        f, gf, _ = _fid_and_grad(Vp - Vm, S, c, c)
+        gV = (1.0 - w) * gf
+        g = torch.cat([gV, -gV], dim=-1)
+        if orth == "Cg":
+            GW = Wv.transpose(-2, -1) @ Wv
+            tW = GW.diagonal(dim1=-2, dim2=-1).sum(-1).clamp_min(1e-12)
+            AW = GW - torch.diag_embed(GW.diagonal(dim1=-2, dim2=-1))
+            a2 = AW.pow(2).sum((-2, -1))
+            d = (a2 / (tW * tW)) * inv_scale_2k
+            if w != 0.0:
+                g = g + (w * inv_scale_2k * (4.0 / (tW * tW))) * (Wv @ AW - (a2 / tW) * Wv)
+        elif orth == "D":
+            GW = Wv.transpose(-2, -1) @ Wv
+            tW = GW.diagonal(dim1=-2, dim2=-1).sum(-1).clamp_min(torch.finfo(Wv.dtype).tiny)
+            Gn = GW / tW
+            d = (Gn - eye_2k / two_k).pow(2).sum((-2, -1)) * inv_scale_2k
+            if w != 0.0:
+                N2 = (Gn * Gn).sum((-2, -1))
+                g = g + (w * inv_scale_2k * (4.0 / tW)) * (Wv @ Gn - N2 * Wv)
+        else:
+            d = o_val(Wv)
+            if w != 0.0:
+                g = g + w * o_grad(Wv)
+        e = (1.0 - w) * f + w * d
+        if lobe and w > 0.0:
+            coef = w * lobe / k
+            e = e + coef * (Vp * Vm).sum()
+            g = g + coef * torch.cat([Vm, Vp], dim=-1)
+        return e, g
 
     trace = [] if keep_trace else None
     t0 = time.time()

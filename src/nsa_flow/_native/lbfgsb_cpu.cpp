@@ -333,6 +333,88 @@ inline double compute_gmap_raw(int64_t n, const scalar_t* x, const scalar_t* g,
 // --------------------------------------------------------------------------
 
 template <typename scalar_t>
+inline bool lbfgsb_build_M_from_gram(int64_t m, int64_t stride_cap,
+                                     const scalar_t* SY_cache,
+                                     const scalar_t* SS_cache,
+                                     double theta, scalar_t* M_out) {
+    if (m == 0) return true;
+    int64_t two_m = 2 * m;
+    scalar_t K_stack[64 * 64];
+    std::vector<scalar_t> K_heap;
+    scalar_t* K = (two_m <= 64) ? K_stack : (K_heap.resize(two_m * two_m), K_heap.data());
+    scalar_t th = static_cast<scalar_t>(theta);
+    for (int64_t i = 0; i < m; ++i) {
+        for (int64_t j = 0; j < m; ++j) {
+            K[i * two_m + j] = (i == j) ? -SY_cache[i * stride_cap + i] : static_cast<scalar_t>(0);
+            K[i * two_m + (m + j)] = (j > i) ? SY_cache[j * stride_cap + i] : static_cast<scalar_t>(0);
+            K[(m + i) * two_m + j] = (i > j) ? SY_cache[i * stride_cap + j] : static_cast<scalar_t>(0);
+            K[(m + i) * two_m + (m + j)] = th * SS_cache[i * stride_cap + j];
+        }
+    }
+    return invert_dense_system<scalar_t>(two_m, K, M_out);
+}
+
+template <typename scalar_t>
+inline bool lbfgsb_push_and_build_M(int64_t n, int64_t mem_cap, int64_t& m_hist,
+                                    scalar_t* S_hist, scalar_t* Y_hist,
+                                    const scalar_t* s_new, const scalar_t* y_new,
+                                    double sy, double yy,
+                                    scalar_t* SY_cache, scalar_t* SS_cache,
+                                    double& theta, scalar_t* M_out) {
+    int64_t slot = 0;
+    if (m_hist < mem_cap) {
+        slot = m_hist;
+        std::memcpy(&S_hist[slot * n], s_new, n * sizeof(scalar_t));
+        std::memcpy(&Y_hist[slot * n], y_new, n * sizeof(scalar_t));
+        m_hist += 1;
+    } else {
+        std::memmove(&S_hist[0], &S_hist[n], (mem_cap - 1) * n * sizeof(scalar_t));
+        std::memmove(&Y_hist[0], &Y_hist[n], (mem_cap - 1) * n * sizeof(scalar_t));
+        for (int64_t i = 0; i < mem_cap - 1; ++i) {
+            for (int64_t j = 0; j < mem_cap - 1; ++j) {
+                SY_cache[i * mem_cap + j] = SY_cache[(i + 1) * mem_cap + (j + 1)];
+                SS_cache[i * mem_cap + j] = SS_cache[(i + 1) * mem_cap + (j + 1)];
+            }
+        }
+        slot = mem_cap - 1;
+        std::memcpy(&S_hist[slot * n], s_new, n * sizeof(scalar_t));
+        std::memcpy(&Y_hist[slot * n], y_new, n * sizeof(scalar_t));
+    }
+
+    // Incremental O(m * n) Gram update for the new row/column `slot`
+    scalar_t col_sy[32];
+    scalar_t row_sy[32];
+    scalar_t col_ss[32];
+    if (slot > 0) {
+        cblas_gemv(CblasNoTrans, static_cast<int>(slot), static_cast<int>(n),
+                   static_cast<scalar_t>(1), S_hist, static_cast<int>(n),
+                   y_new, 1, static_cast<scalar_t>(0), col_sy, 1);
+        cblas_gemv(CblasNoTrans, static_cast<int>(slot), static_cast<int>(n),
+                   static_cast<scalar_t>(1), Y_hist, static_cast<int>(n),
+                   s_new, 1, static_cast<scalar_t>(0), row_sy, 1);
+        cblas_gemv(CblasNoTrans, static_cast<int>(slot), static_cast<int>(n),
+                   static_cast<scalar_t>(1), S_hist, static_cast<int>(n),
+                   s_new, 1, static_cast<scalar_t>(0), col_ss, 1);
+        for (int64_t i = 0; i < slot; ++i) {
+            SY_cache[i * mem_cap + slot] = col_sy[i];
+            SY_cache[slot * mem_cap + i] = row_sy[i];
+            SS_cache[i * mem_cap + slot] = col_ss[i];
+            SS_cache[slot * mem_cap + i] = col_ss[i];
+        }
+    }
+    SY_cache[slot * mem_cap + slot] = static_cast<scalar_t>(sy);
+    double ss_acc = 0.0;
+    for (int64_t i = 0; i < n; ++i) {
+        double si = static_cast<double>(s_new[i]);
+        ss_acc += si * si;
+    }
+    SS_cache[slot * mem_cap + slot] = static_cast<scalar_t>(ss_acc);
+
+    theta = yy / sy;
+    return lbfgsb_build_M_from_gram<scalar_t>(m_hist, mem_cap, SY_cache, SS_cache, theta, M_out);
+}
+
+template <typename scalar_t>
 inline bool lbfgsb_build_M_contiguous(int64_t n, int64_t m,
                                      const scalar_t* S_hist,
                                      const scalar_t* Y_hist,
@@ -775,11 +857,15 @@ inline void lbfgsb_direction_core(
             }
 
             scalar_t* WfWf = ws.WfWf.data();
-            cblas_gemm(CblasNoTrans, CblasTrans,
-                       static_cast<int>(two_m), static_cast<int>(two_m), static_cast<int>(n_free),
+            cblas_syrk(CblasUpper, CblasNoTrans,
+                       static_cast<int>(two_m), static_cast<int>(n_free),
                        static_cast<scalar_t>(1), eff_W_free, eff_stride,
-                       eff_W_free, eff_stride,
                        static_cast<scalar_t>(0), WfWf, static_cast<int>(two_m));
+            for (int64_t r_i = 0; r_i < two_m; ++r_i) {
+                for (int64_t c_i = r_i + 1; c_i < two_m; ++c_i) {
+                    WfWf[c_i * two_m + r_i] = WfWf[r_i * two_m + c_i];
+                }
+            }
 
             scalar_t* Wfr = ws.Wfr.data();
             cblas_gemv(CblasNoTrans, static_cast<int>(two_m), static_cast<int>(n_free),
@@ -1415,9 +1501,7 @@ inline double eval_anchored_objective_raw(
         return E;
     }
 
-    scalar_t* gF = ws.gF.data();
-    scalar_t F = 0.0;
-
+    scalar_t F = static_cast<scalar_t>(0);
     if (fidelity == "subspace") {
         scalar_t* rhs = ws.rhs.data();
         scalar_t* coef = ws.coef.data();
@@ -1444,34 +1528,41 @@ inline double eval_anchored_objective_raw(
             }
         }
 
+        std::memcpy(R, Y, p * k * sizeof(scalar_t));
+        cblas_gemm(CblasNoTrans, CblasNoTrans, static_cast<int>(p), static_cast<int>(k), static_cast<int>(k),
+                   static_cast<scalar_t>(-1), X0, static_cast<int>(k), coef, static_cast<int>(k),
+                   static_cast<scalar_t>(1), R, static_cast<int>(k));
+
         scalar_t R2 = 0, nY2 = 0;
-        for (int64_t r = 0; r < p; ++r) {
-            for (int64_t j = 0; j < k; ++j) {
-                scalar_t py = 0;
-                for (int64_t m = 0; m < k; ++m) {
-                    py += X0[r * k + m] * coef[m * k + j];
-                }
-                scalar_t r_val = Y[r * k + j] - py;
-                R[r * k + j] = r_val;
-                R2 += r_val * r_val;
-                nY2 += Y[r * k + j] * Y[r * k + j];
-            }
+        for (int64_t idx = 0; idx < p * k; ++idx) {
+            scalar_t r_val = R[idx];
+            scalar_t y_val = Y[idx];
+            R2 += r_val * r_val;
+            nY2 += y_val * y_val;
         }
         if (nY2 < tiny) nY2 = tiny;
         F = R2 / nY2;
 
-        if (eval_grad) {
-            scalar_t factor_sub = 2.0 / nY2;
+        if (eval_grad && grad_out != nullptr) {
+            scalar_t c_sub = (static_cast<scalar_t>(1) - w) * (static_cast<scalar_t>(2) / nY2);
             for (int64_t idx = 0; idx < p * k; ++idx) {
-                gF[idx] = factor_sub * (R[idx] - F * Y[idx]);
+                grad_out[idx] = c_sub * (R[idx] - F * Y[idx]);
             }
         }
-    } else { // "anchor"
+    } else { // "anchor" (k > 8)
         scalar_t R2 = 0;
-        for (int64_t idx = 0; idx < p * k; ++idx) {
-            scalar_t diff = Y[idx] - X0[idx];
-            R2 += diff * diff;
-            if (eval_grad) gF[idx] = (2.0 / denom) * diff;
+        scalar_t c_anc = (static_cast<scalar_t>(1) - w) * (static_cast<scalar_t>(2) / denom);
+        if (eval_grad && grad_out != nullptr) {
+            for (int64_t idx = 0; idx < p * k; ++idx) {
+                scalar_t diff = Y[idx] - X0[idx];
+                R2 += diff * diff;
+                grad_out[idx] = c_anc * diff;
+            }
+        } else {
+            for (int64_t idx = 0; idx < p * k; ++idx) {
+                scalar_t diff = Y[idx] - X0[idx];
+                R2 += diff * diff;
+            }
         }
         F = R2 / denom;
     }
@@ -1497,9 +1588,14 @@ inline double eval_anchored_objective_raw(
             }
         }
     } else {
-        cblas_gemm(CblasTrans, CblasNoTrans, static_cast<int>(k), static_cast<int>(k), static_cast<int>(p),
-                   static_cast<scalar_t>(1), Y, static_cast<int>(k), Y, static_cast<int>(k),
+        cblas_syrk(CblasUpper, CblasTrans, static_cast<int>(k), static_cast<int>(p),
+                   static_cast<scalar_t>(1), Y, static_cast<int>(k),
                    static_cast<scalar_t>(0), B, static_cast<int>(k));
+        for (int64_t i = 0; i < k; ++i) {
+            for (int64_t j = i + 1; j < k; ++j) {
+                B[j * k + i] = B[i * k + j];
+            }
+        }
     }
 
     scalar_t D = 0;
@@ -1540,33 +1636,27 @@ inline double eval_anchored_objective_raw(
 
     double E = static_cast<double>((1.0 - w) * F + (k > 1 ? w * D : static_cast<scalar_t>(0)));
 
-    if (eval_grad && grad_out != nullptr) {
-        scalar_t factor_D_D = (k > 1) ? (4.0 / (scale_k_D * t)) : static_cast<scalar_t>(0);
-        scalar_t factor_D_cg = (k > 1) ? (4.0 / (t * t * scale_k_cg)) : static_cast<scalar_t>(0);
-        scalar_t scale_cg = (t > 0) ? (a2 / t) : static_cast<scalar_t>(0);
-
-        for (int64_t r = 0; r < p; ++r) {
-            for (int64_t j = 0; j < k; ++j) {
-                scalar_t gF_val = gF[r * k + j];
-                scalar_t gD = 0;
-                if (k > 1 && w > 0.0) {
-                    if (is_orth_cg) {
-                        scalar_t v_off = 0;
-                        for (int64_t m = 0; m < k; ++m) {
-                            if (m != j) v_off += Y[r * k + m] * B[m * k + j];
-                        }
-                        gD = factor_D_cg * (v_off - scale_cg * Y[r * k + j]);
-                    } else {
-                        scalar_t vg = 0;
-                        for (int64_t m = 0; m < k; ++m) {
-                            vg += Y[r * k + m] * G[m * k + j];
-                        }
-                        gD = factor_D_D * (vg - N2 * Y[r * k + j]);
-                    }
+    if (eval_grad && grad_out != nullptr && k > 1 && w > static_cast<scalar_t>(0)) {
+        scalar_t* M_orth = ws.A.data();
+        if (is_orth_cg) {
+            scalar_t c_cg = w * (static_cast<scalar_t>(4) / (t * t * scale_k_cg));
+            scalar_t scale_cg = (t > 0) ? (a2 / t) : static_cast<scalar_t>(0);
+            for (int64_t i = 0; i < k; ++i) {
+                for (int64_t j = 0; j < k; ++j) {
+                    M_orth[i * k + j] = c_cg * ((i == j) ? (-scale_cg) : B[i * k + j]);
                 }
-                grad_out[r * k + j] = (1.0 - w) * gF_val + (w > 0.0 && k > 1 ? w * gD : static_cast<scalar_t>(0));
+            }
+        } else {
+            scalar_t c_D = w * (static_cast<scalar_t>(4) / (scale_k_D * t));
+            for (int64_t i = 0; i < k; ++i) {
+                for (int64_t j = 0; j < k; ++j) {
+                    M_orth[i * k + j] = c_D * (G[i * k + j] - ((i == j) ? N2 : static_cast<scalar_t>(0)));
+                }
             }
         }
+        cblas_gemm(CblasNoTrans, CblasNoTrans, static_cast<int>(p), static_cast<int>(k), static_cast<int>(k),
+                   static_cast<scalar_t>(1), Y, static_cast<int>(k), M_orth, static_cast<int>(k),
+                   static_cast<scalar_t>(1), grad_out, static_cast<int>(k));
     }
     return E;
 }
@@ -1849,6 +1939,8 @@ lbfgsb_solve_impl(const at::Tensor& x0_in,
 
     std::vector<scalar_t> S_hist(mem_cap * n, 0);
     std::vector<scalar_t> Y_hist(mem_cap * n, 0);
+    std::vector<scalar_t> SY_cache(mem_cap * mem_cap, 0);
+    std::vector<scalar_t> SS_cache(mem_cap * mem_cap, 0);
     std::vector<scalar_t> M_buf((2 * mem_cap) * (2 * mem_cap), 0);
     int64_t m_hist = 0;
     double theta = 1.0;
@@ -2112,18 +2204,10 @@ lbfgsb_solve_impl(const at::Tensor& x0_in,
             yy += static_cast<double>(yi) * static_cast<double>(yi);
         }
         if (yy > 0.0 && sy > 2.2e-16 * yy) {
-            if (m_hist < mem_cap) {
-                std::memcpy(&S_hist[m_hist * n], s_temp.data(), n * sizeof(scalar_t));
-                std::memcpy(&Y_hist[m_hist * n], y_temp.data(), n * sizeof(scalar_t));
-                m_hist += 1;
-            } else {
-                std::memmove(&S_hist[0], &S_hist[n], (mem_cap - 1) * n * sizeof(scalar_t));
-                std::memmove(&Y_hist[0], &Y_hist[n], (mem_cap - 1) * n * sizeof(scalar_t));
-                std::memcpy(&S_hist[(mem_cap - 1) * n], s_temp.data(), n * sizeof(scalar_t));
-                std::memcpy(&Y_hist[(mem_cap - 1) * n], y_temp.data(), n * sizeof(scalar_t));
-            }
-            theta = yy / sy;
-            bool ok = lbfgsb_build_M_contiguous<scalar_t>(n, m_hist, S_hist.data(), Y_hist.data(), theta, M_buf.data());
+            bool ok = lbfgsb_push_and_build_M<scalar_t>(
+                n, mem_cap, m_hist, S_hist.data(), Y_hist.data(),
+                s_temp.data(), y_temp.data(), sy, yy,
+                SY_cache.data(), SS_cache.data(), theta, M_buf.data());
             if (!ok) {
                 m_hist = 0;
                 theta = 1.0;
@@ -2233,7 +2317,7 @@ struct AnchoredSolverWorkspace {
     std::vector<uint8_t> fixed;
     std::vector<scalar_t> x_trial, g_trial, x_prev, g_prev, x_lo, g_lo, x_new, g_new;
     std::vector<scalar_t> s_temp, y_temp;
-    std::vector<scalar_t> S_hist, Y_hist, M_buf;
+    std::vector<scalar_t> S_hist, Y_hist, SY_cache, SS_cache, M_buf;
     std::vector<double> E_win, g_win;
     DirectionWorkspace<scalar_t> ws_dir;
     ObjectiveWorkspace<scalar_t> ws_obj;
@@ -2273,6 +2357,8 @@ struct AnchoredSolverWorkspace {
         int64_t mm = (2 * mem_cap) * (2 * mem_cap);
         if (static_cast<int64_t>(M_buf.size()) < mm) {
             M_buf.resize(mm);
+            SY_cache.resize(mem_cap * mem_cap);
+            SS_cache.resize(mem_cap * mem_cap);
         }
         ws_dir.resize(n, mem_cap);
         if (static_cast<int64_t>(ws_obj.B.size()) < k * k) {
@@ -2288,20 +2374,41 @@ struct AnchoredSolverWorkspace {
     }
 };
 
-// Returns: 0 = no column denser than n_keep (Stage 2 not needed),
+// Returns: 0 = no column denser than target n_keep (Stage 2 not needed),
 //          1 = at least one column denser, no boundary tie (mask_out & ys_out filled),
 //          2 = boundary tie detected (caller falls back to Python simlr_sparseness).
+// ``n_keep_cols`` (when non-null) has length ``k``, where ``<= 0`` or ``>= p`` leaves column ``j`` unconstrained.
 template <typename scalar_t>
 int select_hard_support_raw(
-    int64_t p, int64_t k, int64_t n_keep,
+    int64_t p, int64_t k, int64_t n_keep_scalar,
+    const int64_t* n_keep_cols,
     const scalar_t* Y,
     scalar_t* mask_out, scalar_t* ys_out,
     std::vector<std::pair<scalar_t, int64_t>>& col_sort) {
-    if (n_keep <= 0 || n_keep >= p || p <= 1 || k <= 0) return 0;
+    if (p <= 1 || k <= 0) return 0;
+    if (n_keep_cols == nullptr && (n_keep_scalar <= 0 || n_keep_scalar >= p)) return 0;
+    if (n_keep_cols != nullptr) {
+        bool any_constrained = false;
+        for (int64_t j = 0; j < k; ++j) {
+            if (n_keep_cols[j] > 0 && n_keep_cols[j] < p) {
+                any_constrained = true;
+                break;
+            }
+        }
+        if (!any_constrained) return 0;
+    }
     const scalar_t eps_tie_rel = static_cast<scalar_t>(16.0) * std::numeric_limits<scalar_t>::epsilon();
     const scalar_t dust_rel = static_cast<scalar_t>(1e-12);
     bool any_dense = false;
     for (int64_t j = 0; j < k; ++j) {
+        int64_t n_keep = (n_keep_cols != nullptr) ? n_keep_cols[j] : n_keep_scalar;
+        if (n_keep <= 0 || n_keep >= p) {
+            for (int64_t r = 0; r < p; ++r) {
+                mask_out[r * k + j] = static_cast<scalar_t>(1);
+                ys_out[r * k + j] = Y[r * k + j];
+            }
+            continue;
+        }
         scalar_t max_mag = static_cast<scalar_t>(0);
         for (int64_t r = 0; r < p; ++r) {
             scalar_t a = std::abs(Y[r * k + j]);
@@ -2501,6 +2608,8 @@ RetractStats solve_anchored_raw(
     scalar_t* y_temp = tl.y_temp.data();
     scalar_t* S_hist = tl.S_hist.data();
     scalar_t* Y_hist = tl.Y_hist.data();
+    scalar_t* SY_cache = tl.SY_cache.data();
+    scalar_t* SS_cache = tl.SS_cache.data();
     scalar_t* M_buf = tl.M_buf.data();
 
     int64_t m_hist = 0;
@@ -2848,18 +2957,10 @@ RetractStats solve_anchored_raw(
             yy += static_cast<double>(yi) * static_cast<double>(yi);
         }
         if (yy > 0.0 && sy > 2.2e-16 * yy) {
-            if (m_hist < mem_cap) {
-                std::memcpy(&S_hist[m_hist * n], s_temp, n * sizeof(scalar_t));
-                std::memcpy(&Y_hist[m_hist * n], y_temp, n * sizeof(scalar_t));
-                m_hist += 1;
-            } else {
-                std::memmove(&S_hist[0], &S_hist[n], (mem_cap - 1) * n * sizeof(scalar_t));
-                std::memmove(&Y_hist[0], &Y_hist[n], (mem_cap - 1) * n * sizeof(scalar_t));
-                std::memcpy(&S_hist[(mem_cap - 1) * n], s_temp, n * sizeof(scalar_t));
-                std::memcpy(&Y_hist[(mem_cap - 1) * n], y_temp, n * sizeof(scalar_t));
-            }
-            theta = yy / sy;
-            if (!lbfgsb_build_M_contiguous<scalar_t>(n, m_hist, S_hist, Y_hist, theta, M_buf)) {
+            if (!lbfgsb_push_and_build_M<scalar_t>(
+                    n, mem_cap, m_hist, S_hist, Y_hist,
+                    s_temp, y_temp, sy, yy,
+                    SY_cache, SS_cache, theta, M_buf)) {
                 m_hist = 0;
                 theta = 1.0;
             }
@@ -2912,6 +3013,7 @@ RetractStats solve_anchored_sparse_raw(
     const scalar_t* init_ptr,
     const scalar_t* mask_in_ptr,
     int64_t n_keep,
+    const int64_t* n_keep_cols,
     double w, bool nonneg, bool is_orth_cg,
     double tol, int64_t max_grad, int64_t memory,
     double sigma, int64_t patience, double rtol, double stall_slack,
@@ -2934,7 +3036,8 @@ RetractStats solve_anchored_sparse_raw(
         tol, max_grad, memory, sigma, patience, rtol, stall_slack,
         nullptr, Y_out_ptr);
 
-    if (n_keep <= 0 || n_keep >= p || k <= 1 || st1.stop == "skipped") {
+    bool has_vec = (n_keep_cols != nullptr);
+    if ((!has_vec && (n_keep <= 0 || n_keep >= p)) || k <= 1 || st1.stop == "skipped") {
         return st1;
     }
 
@@ -2943,7 +3046,7 @@ RetractStats solve_anchored_sparse_raw(
     tl_sp.ensure(p, k, mem_cap);
 
     int sel = select_hard_support_raw<scalar_t>(
-        p, k, n_keep, Y_out_ptr,
+        p, k, n_keep, n_keep_cols, Y_out_ptr,
         tl_sp.mask_vec.data(), tl_sp.ys_buf.data(), tl_sp.col_sort);
 
     if (sel == 0) {
@@ -2976,11 +3079,16 @@ retract_anchored_cpu(
     double w, bool nonneg, const std::string& orth,
     double tol, int64_t max_grad, int64_t memory,
     const c10::optional<at::Tensor>& mask_opt,
-    int64_t n_keep) {
+    int64_t n_keep,
+    const std::vector<int64_t>& n_keep_vec) {
 
     auto target = target_in.contiguous();
     int64_t p = target.size(0);
     int64_t k = target.size(1);
+    if (!n_keep_vec.empty() && static_cast<int64_t>(n_keep_vec.size()) != k) {
+        throw std::invalid_argument("n_keep_vec length must equal k");
+    }
+    const int64_t* nk_cols = n_keep_vec.empty() ? nullptr : n_keep_vec.data();
     at::Tensor init_t;
     bool has_init = init_opt.has_value() && init_opt->defined() && init_opt->numel() > 0;
     if (has_init) init_t = init_opt->contiguous();
@@ -2999,7 +3107,7 @@ retract_anchored_cpu(
             const scalar_t* init_ptr = has_init ? init_t.data_ptr<scalar_t>() : nullptr;
             const scalar_t* mask_ptr = has_mask ? mask_t.data_ptr<scalar_t>() : nullptr;
             stats = solve_anchored_sparse_raw<scalar_t>(
-                p, k, target.data_ptr<scalar_t>(), init_ptr, mask_ptr, n_keep,
+                p, k, target.data_ptr<scalar_t>(), init_ptr, mask_ptr, n_keep, nk_cols,
                 w, nonneg, is_orth_cg, tol, max_grad, memory,
                 1e-4, 50, 1e-12, 1e3, Y_out.data_ptr<scalar_t>(),
                 sparse_stage, need_tie_break);
@@ -3016,12 +3124,17 @@ retract_anchored_batched_cpu(
     const std::vector<double>& ws,
     bool nonneg, const std::string& orth,
     double tol, int64_t max_grad, int64_t memory,
-    int64_t n_keep) {
+    int64_t n_keep,
+    const std::vector<int64_t>& n_keep_vec) {
 
     auto target = target_in.contiguous();
     int64_t B = target.size(0);
     int64_t p = target.size(1);
     int64_t k = target.size(2);
+    if (!n_keep_vec.empty() && static_cast<int64_t>(n_keep_vec.size()) != k) {
+        throw std::invalid_argument("n_keep_vec length must equal k");
+    }
+    const int64_t* nk_cols = n_keep_vec.empty() ? nullptr : n_keep_vec.data();
     int64_t stride = p * k;
     at::Tensor init_t;
     bool has_init = init_opt.has_value() && init_opt->defined() && init_opt->numel() > 0;
@@ -3050,7 +3163,7 @@ retract_anchored_batched_cpu(
                     bool sp_b = false;
                     bool tie_b = false;
                     auto st = solve_anchored_sparse_raw<scalar_t>(
-                        p, k, X_base + b * stride, init_b, nullptr, n_keep,
+                        p, k, X_base + b * stride, init_b, nullptr, n_keep, nk_cols,
                         wb, nonneg, is_orth_cg, tol, max_grad, memory,
                         1e-4, 50, 1e-12, 1e3, Y_base + b * stride,
                         sp_b, tie_b);
@@ -3113,15 +3226,17 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("sigma") = 1e-4, py::arg("patience") = 50, py::arg("rtol") = 1e-12,
           py::arg("stall_slack") = 1e3, py::arg("callback") = py::none());
     m.def("retract_anchored_cpu", &nsa_flow::retract_anchored_cpu,
-          "Zero-overhead pure-C++ anchored L-BFGS-B retraction (with optional sparse stage)",
+          "Zero-overhead pure-C++ anchored L-BFGS-B retraction (with optional scalar or per-column sparse stage)",
           py::arg("target"), py::arg("init") = py::none(), py::arg("w") = 0.5,
           py::arg("nonneg") = true, py::arg("orth") = "D",
           py::arg("tol") = 1e-6, py::arg("max_grad") = 2000, py::arg("memory") = 10,
-          py::arg("mask") = py::none(), py::arg("n_keep") = 0);
+          py::arg("mask") = py::none(), py::arg("n_keep") = 0,
+          py::arg("n_keep_vec") = std::vector<int64_t>{});
     m.def("retract_anchored_batched_cpu", &nsa_flow::retract_anchored_batched_cpu,
-          "Parallel batched [B, p, k] pure-C++ anchored L-BFGS-B retraction (with optional sparse stage)",
+          "Parallel batched [B, p, k] pure-C++ anchored L-BFGS-B retraction (with optional scalar or per-column sparse stage)",
           py::arg("target"), py::arg("init") = py::none(), py::arg("ws") = std::vector<double>{0.5},
           py::arg("nonneg") = true, py::arg("orth") = "D",
           py::arg("tol") = 1e-6, py::arg("max_grad") = 2000, py::arg("memory") = 10,
-          py::arg("n_keep") = 0);
+          py::arg("n_keep") = 0,
+          py::arg("n_keep_vec") = std::vector<int64_t>{});
 }
